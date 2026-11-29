@@ -165,8 +165,8 @@
 				</span>
 			{/if}
 			<Button
-				size="sm"
-				variant="ghost"
+				size="lg"
+				variant="secondary"
 				icon={FolderOutput}
 				label="Empty bin {bin.global_index + 1}"
 				disabled={clearDisabled || !contents || contents.piece_count === 0}
