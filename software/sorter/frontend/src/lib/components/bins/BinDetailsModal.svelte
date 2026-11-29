@@ -9,6 +9,7 @@
 	import Popover from '$lib/components/ui/Popover.svelte';
 	import { sortingProfileStore } from '$lib/stores/sortingProfile.svelte';
 	import Plus from '@lucide/svelte/icons/plus';
+	import FolderOutput from '@lucide/svelte/icons/folder-output';
 	import Tag from '@lucide/svelte/icons/tag';
 	import X from '@lucide/svelte/icons/x';
 	import { categoryLabel, formatCategoryName, itemDisplayName, itemSecondaryText, pieceTooltip, previewUrl } from './pieces';
@@ -20,6 +21,9 @@
 		detailsBin,
 		baseUrl,
 		layers,
+		emptyBusy = false,
+		emptyDisabled = false,
+		onEmpty,
 		onSaved,
 		onError
 	}: {
@@ -27,6 +31,10 @@
 		detailsBin: { bin: BinInfo; layerIndex: number; contents: BinContents | null } | null;
 		baseUrl: string;
 		layers: LayerInfo[];
+		// Emptying the bin from here: the same action as the button on its card.
+		emptyBusy?: boolean;
+		emptyDisabled?: boolean;
+		onEmpty: () => void;
 		onSaved: (message: string) => void;
 		onError: (message: string) => void;
 	} = $props();
@@ -319,4 +327,9 @@
 			{/if}
 		</div>
 	{/if}
+	{#snippet footer()}
+		<Button size="lg" icon={FolderOutput} loading={emptyBusy} disabled={emptyDisabled} onclick={onEmpty}>
+			{emptyBusy ? 'Emptying…' : 'Empty this bin'}
+		</Button>
+	{/snippet}
 </Modal>

@@ -1064,6 +1064,8 @@
 	<p class="px-3 py-2 text-sm text-ink-muted">{autoAssignResult}</p>
 {/snippet}
 
+<!-- The dialogs sit outside the page's root, so they take its density here. -->
+<div class={touch ? 'touch-density contents' : 'contents'}>
 <Modal
 	open={isGlobalClearing()}
 	title={globalClearingTitle()}
@@ -1081,9 +1083,32 @@
 	{detailsBin}
 	baseUrl={baseUrl()}
 	{layers}
+	emptyBusy={detailsBin
+		? hasClearingKey(`empty-bin-${detailsBin.layerIndex}-${detailsBin.bin.section_index}-${detailsBin.bin.bin_index}`)
+		: false}
+	emptyDisabled={!detailsBin ||
+		!detailsBin.contents ||
+		detailsBin.contents.piece_count === 0 ||
+		homing ||
+		!!movingTo ||
+		isGlobalClearing() ||
+		togglingLayerKey !== null ||
+		isBinClearing(detailsBin.layerIndex, detailsBin.bin.section_index, detailsBin.bin.bin_index)}
+	onEmpty={() => {
+		if (!detailsBin) return;
+		const { bin, layerIndex } = detailsBin;
+		void runBinAction(
+			'contents/clear',
+			'bin',
+			{ layer_index: layerIndex, section_index: bin.section_index, bin_index: bin.bin_index },
+			`Please make sure bin ${bin.global_index + 1} is physically empty first. This will mark the bin as emptied but keep its assignment.`,
+			`empty-bin-${layerIndex}-${bin.section_index}-${bin.bin_index}`
+		);
+	}}
 	onSaved={(message) => {
 		statusMsg = message;
 		void loadLayout();
 	}}
 	onError={(message) => (error = message)}
 />
+</div>
