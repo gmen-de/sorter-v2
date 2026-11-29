@@ -1,8 +1,5 @@
 <script lang="ts">
-	import ArchiveX from '@lucide/svelte/icons/archive-x';
-	import FolderOutput from '@lucide/svelte/icons/folder-output';
 	import Badge from '$lib/components/ui/Badge.svelte';
-	import Button from '$lib/components/ui/Button.svelte';
 	import Panel from '$lib/components/ui/Panel.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
 	import Switch from '$lib/components/ui/Switch.svelte';
@@ -15,9 +12,6 @@
 		isActive,
 		layerBusy,
 		layerClearingLabel,
-		emptyBusy,
-		resetBusy,
-		niiBusy,
 		niiDisabled,
 		controlsDisabled,
 		clearDisabled,
@@ -37,9 +31,6 @@
 		searchActive = false,
 		searchMatch = () => true,
 		onToggleEnabled,
-		onEmptyLayer,
-		onResetLayer,
-		onToggleNii,
 		onToggleSection,
 		onPointSection,
 		onOpenDetails,
@@ -52,9 +43,6 @@
 		isActive: boolean;
 		layerBusy: boolean;
 		layerClearingLabel: string;
-		emptyBusy: boolean;
-		resetBusy: boolean;
-		niiBusy: boolean;
 		niiDisabled: boolean;
 		controlsDisabled: boolean;
 		clearDisabled: boolean;
@@ -74,9 +62,6 @@
 		searchActive?: boolean;
 		searchMatch?: (bin: BinInfo) => boolean;
 		onToggleEnabled: (enabled: boolean) => void;
-		onEmptyLayer: () => void;
-		onResetLayer: () => void;
-		onToggleNii: (enabled: boolean) => void;
 		onToggleSection: (sectionIndex: number, enabled: boolean) => void;
 		onPointSection: (sectionIndex: number) => void;
 		onOpenDetails: (bin: BinInfo) => void;
@@ -85,8 +70,6 @@
 		onResetBin: (bin: BinInfo) => void;
 		onToggleBinNii: (bin: BinInfo, enabled: boolean) => void;
 	} = $props();
-
-	const layerNii = $derived(layer.bins.length > 0 && layer.bins.every((b) => b.not_in_inventory));
 
 	// The physical layer is a ring split into sections, each holding a few bins.
 	// Group the flat bins list back into sections so the grid mirrors the machine.
@@ -127,26 +110,6 @@
 		</div>
 	{/if}
 	<div class="flex flex-col gap-4 {layer.enabled ? '' : 'opacity-60'}">
-		<div class="flex flex-wrap items-center gap-2">
-			<Button size="sm" icon={FolderOutput} loading={emptyBusy} disabled={clearDisabled} onclick={onEmptyLayer}>
-				{emptyBusy ? 'Emptying…' : 'Empty the layer'}
-			</Button>
-			<Button size="sm" icon={ArchiveX} loading={resetBusy} disabled={clearDisabled} onclick={onResetLayer}>
-				{resetBusy ? 'Resetting…' : 'Reset the layer'}
-			</Button>
-			<Button
-				size="sm"
-				variant={layerNii ? 'primary' : 'secondary'}
-				loading={niiBusy}
-				disabled={niiDisabled}
-				onclick={() => onToggleNii(!layerNii)}
-			>
-				{niiBusy ? 'Saving…' : layerNii ? 'Not-in-inventory mode is on' : 'Not-in-inventory mode'}
-			</Button>
-			<span class="text-sm text-ink-muted">
-				Not-in-inventory mode sends pieces missing from the active BrickLink inventory (.bsx) to this layer.
-			</span>
-		</div>
 		<div class="grid grid-cols-1 gap-x-6 gap-y-5 md:grid-cols-2 2xl:grid-cols-3">
 			{#each sections as section (section.sectionIndex)}
 				<SectionGroup

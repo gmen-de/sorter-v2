@@ -156,6 +156,18 @@ together and nothing reads cramped next to its neighbor.
 Use them through Tailwind's variable syntax: `h-(--size-control)`,
 `px-(--pad-panel)`.
 
+## Touch screens
+
+A screen used with a finger takes the touch density: put `touch-density` on
+the page's root and every control steps up together, so nothing is left small
+beside its neighbors. A control is 44px (and `lg` 52px), a switch 52 x 30, a
+tab 48px, a menu item 44px, a row's padding 16px. A fingertip needs about 7 to
+9mm, which at a tablet's pixel density is 44px of CSS. The class only changes
+the tokens above; the components are the same ones, so the same page reads at
+either density. The app decides when a screen is a touch screen (the Sorter
+UI uses `(pointer: coarse)`), and only a page that has been laid out for it
+opts in, so a desktop keeps the dense scale.
+
 ## Narrow screens
 
 Everything works at 390px wide: the top bar folds its pages into one menu

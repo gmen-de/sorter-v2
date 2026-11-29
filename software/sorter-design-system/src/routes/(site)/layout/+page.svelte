@@ -5,6 +5,7 @@
 	import SiteSection from '$lib/site/SiteSection.svelte';
 	import Specimen from '$lib/site/Specimen.svelte';
 	import Button from '$lib/components/Button.svelte';
+	import Switch from '$lib/components/Switch.svelte';
 	import AppPageHeader from '$lib/components/PageHeader.svelte';
 
 	const spacing = [
@@ -174,6 +175,24 @@
 			class="flex h-(--size-badge) items-center rounded-badge bg-well px-(--pad-badge) text-xs text-ink"
 		>
 			Badge, 22px
+		</div>
+	</div>
+</SiteSection>
+
+<SiteSection
+	title="Touch screens"
+	lead="A screen used with a finger takes the touch density: put touch-density on the page's root and every control steps up together, 44px instead of 36 or 30. The components are the same ones."
+>
+	<div class="grid gap-4 md:grid-cols-2">
+		<div class="flex flex-wrap items-center gap-3 rounded-panel bg-surface p-6">
+			<Button size="sm">Dense, 30px</Button>
+			<Button>Control, 36px</Button>
+			<Switch checked label="Dense switch" />
+		</div>
+		<div class="touch-density flex flex-wrap items-center gap-3 rounded-panel bg-surface p-6">
+			<Button size="sm">Touch, 44px</Button>
+			<Button>Touch, 44px</Button>
+			<Switch checked label="Touch switch" />
 		</div>
 	</div>
 </SiteSection>

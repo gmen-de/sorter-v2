@@ -3,6 +3,17 @@
 What was decided, and when. When a rule changes, the rule's own file changes
 and a dated entry goes here; the history is git.
 
+## 2026-11-29
+
+- **A touch density, opted into by a page.** The bins page is used on a
+  10-inch Android tablet, where a 30px button and a 22px switch are too small
+  for a finger. Rather than make every control larger everywhere, or let a page
+  set its own sizes, the system gets one class, `touch-density`, that steps the
+  size tokens up together (44px controls, a 52 x 30 switch, 48px tabs, 44px
+  menu items). A page that is laid out for touch puts it on its root, and the
+  app decides when to (`(pointer: coarse)`); everything else keeps the dense
+  scale. See [layout.md](layout.md#touch-screens).
+
 ## 2026-10-18
 
 - **Dense settings rows keep their explanation behind an info icon, at the

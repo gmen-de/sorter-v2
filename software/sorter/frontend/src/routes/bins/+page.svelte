@@ -4,10 +4,11 @@
 	import AppShell from '$lib/components/AppShell.svelte';
 	import BinDetailsModal from '$lib/components/bins/BinDetailsModal.svelte';
 	import BinLayoutSection from '$lib/components/bins/BinLayoutSection.svelte';
-	import BinsHeaderActions from '$lib/components/bins/BinsHeaderActions.svelte';
+	import BinsMaintenancePanel from '$lib/components/bins/BinsMaintenancePanel.svelte';
 	import BinSearchBar from '$lib/components/bins/BinSearchBar.svelte';
 	import ColumnsPanel from '$lib/components/bins/ColumnsPanel.svelte';
 	import DiscardBinCard from '$lib/components/bins/DiscardBinCard.svelte';
+	import LayerMaintenancePanel from '$lib/components/bins/LayerMaintenancePanel.svelte';
 	import LayerPanel from '$lib/components/bins/LayerPanel.svelte';
 	import { categoryLabel } from '$lib/components/bins/pieces';
 	import SnapshotsModal from '$lib/components/bins/SnapshotsModal.svelte';
@@ -21,6 +22,7 @@
 	import SettingRow from '$lib/components/ui/SettingRow.svelte';
 	import Skeleton from '$lib/components/ui/Skeleton.svelte';
 	import Switch from '$lib/components/ui/Switch.svelte';
+	import Tabs from '$lib/components/ui/Tabs.svelte';
 	import { getMachinesContext } from '$lib/machines/context';
 	import { sortingProfileStore } from '$lib/stores/sortingProfile.svelte';
 	import { onMount } from 'svelte';
@@ -74,6 +76,13 @@
 	let savingExitBin = $state(false);
 	let setProgressByCategoryId = $state<Record<string, SetProgressSummary>>({});
 	let searchQuery = $state('');
+
+	// The page has two views: the bins themselves, and the settings that used to
+	// sit around them (what touches every bin, the layout, the assignments).
+	let tab = $state<'bins' | 'settings'>('bins');
+	// A tablet is used with a finger: the page then takes the system's touch
+	// density (docs/layout.md#touch-screens).
+	const touch = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
 
 	const searchActive = $derived(searchQuery.trim().length > 0);
 
@@ -826,10 +835,117 @@
 <svelte:head><title>Sorter - Bins</title></svelte:head>
 
 <AppShell>
-	<div class="mx-auto flex w-full max-w-[1500px] flex-col gap-(--gap-panels) px-4 py-6 sm:px-6">
-		<PageHeader title="Bins" description="What each bin holds and which categories it takes.">
-			{#snippet actions()}
-				<BinsHeaderActions
+	<div
+		class="mx-auto flex w-full max-w-[1500px] flex-col gap-(--gap-panels) px-4 py-6 sm:px-6 {touch
+			? 'touch-density'
+			: ''}"
+	>
+		<PageHeader title="Bins" description="What each bin holds and which categories it takes." />
+
+		<Tabs
+			bind:value={tab}
+			label="Bins views"
+			items={[
+				{ value: 'bins', label: 'Bins' },
+				{ value: 'settings', label: 'Settings' }
+			]}
+		/>
+
+		{#if statusMsg}<Alert tone="success">{statusMsg}</Alert>{/if}
+		{#if error}<Alert tone="danger">{error}</Alert>{/if}
+
+		{#if tab === 'bins'}
+			{#if !loading && layers.length > 0}
+				<BinSearchBar bind:query={searchQuery} matchCount={searchMatchCount} totalBins={totalBinCount} />
+			{/if}
+
+			{#if loading}
+				<div class="flex flex-col gap-(--gap-panels)" aria-busy="true">
+					{#each Array(2) as _layerUnused}
+						<Panel>
+							<div class="mb-4 flex items-center justify-between gap-4">
+								<Skeleton class="h-5 w-40" />
+								<Skeleton class="h-6 w-16" />
+							</div>
+							<div class="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-6">
+								{#each Array(6) as _binUnused}
+									<div class="flex flex-col gap-2 rounded-control bg-well p-2.5">
+										<Skeleton class="h-5 w-3/4" />
+										<div class="grid grid-cols-4 gap-2">
+											{#each Array(4) as _thumbUnused}
+												<Skeleton class="aspect-square w-full" />
+											{/each}
+										</div>
+										<Skeleton class="h-4 w-16" />
+									</div>
+								{/each}
+							</div>
+						</Panel>
+					{/each}
+				</div>
+			{:else if layers.length === 0}
+				<EmptyState title="No storage layers are configured" />
+			{:else}
+				{#each layers as layer (layer.layer_index)}
+					{@const layerBusy = isLayerClearing(layer.layer_index)}
+					{@const layerIsActive = activeLayer === layer.layer_index}
+					<LayerPanel
+						{layer}
+						isActive={layerIsActive}
+						{layerBusy}
+						layerClearingLabel={layerClearingLabel(layer.layer_index)}
+						niiDisabled={niiBusyLayer !== null}
+						controlsDisabled={homing || !!movingTo || hasAnyClearing() || togglingLayerKey !== null}
+						clearDisabled={homing || !!movingTo || isGlobalClearing() || layerBusy || togglingLayerKey !== null}
+						sectionToggleDisabled={homing || !!movingTo || hasAnyClearing() || sectionBusyKey !== null}
+						pointDisabled={homing || !!movingTo || pointingSectionKey !== null}
+						pointingKey={pointingSectionKey}
+						{contentsLoaded}
+						contentsFor={(bin) => contentsForBin(layer.layer_index, bin)}
+						setMetaFor={(bin) => assignedSetMeta(bin.category_ids)}
+						setProgressFor={(bin) => binSetProgress(bin.category_ids)}
+						isCurrentBin={(bin) => isCurrentBin(bin) && layerIsActive}
+						isMovingBin={(bin) => movingTo === `${layer.layer_index}-${bin.section_index}-${bin.bin_index}`}
+						isClearingBin={(bin) => isBinClearing(layer.layer_index, bin.section_index, bin.bin_index)}
+						binClearingLabel={(bin) => binClearingLabel(layer.layer_index, bin.section_index, bin.bin_index)}
+						sectionEnabled={(sectionIndex) => sectionEnabled(layer, sectionIndex)}
+						moveDisabled={!!movingTo || homing || hasAnyClearing()}
+						{searchActive}
+						searchMatch={(bin) => binMatchesSearch(layer.layer_index, bin)}
+						onToggleEnabled={(enabled) => void toggleLayerEnabled(layer.layer_index, enabled)}
+						onToggleBinNii={(bin, enabled) => void setBinNotInInventory(layer.layer_index, bin, enabled)}
+						onToggleSection={(sectionIndex, enabled) =>
+							void setSectionEnabled(
+								'section',
+								enabled,
+								{ layer_index: layer.layer_index, section_index: sectionIndex },
+								`sec-${layer.layer_index}-${sectionIndex}`
+							)}
+						onPointSection={(sectionIndex) => void pointAtSection(sectionIndex)}
+						onOpenDetails={(bin) => openBinDetails(layer.layer_index, bin)}
+						onMoveTo={(bin) => void moveToBin(layer.layer_index, bin.section_index, bin.bin_index)}
+						onEmptyBin={(bin) =>
+							void runBinAction(
+								'contents/clear',
+								'bin',
+								{ layer_index: layer.layer_index, section_index: bin.section_index, bin_index: bin.bin_index },
+								`Please make sure bin ${bin.global_index + 1} is physically empty first. This will mark the bin as emptied but keep its assignment.`,
+								`empty-bin-${layer.layer_index}-${bin.section_index}-${bin.bin_index}`
+							)}
+						onResetBin={(bin) =>
+							void runBinAction(
+								'categories/clear',
+								'bin',
+								{ layer_index: layer.layer_index, section_index: bin.section_index, bin_index: bin.bin_index },
+								`Please make sure bin ${bin.global_index + 1} is physically empty first. This will remove the learned assignment for just this bin and mark it as empty.`,
+								`reset-bin-${layer.layer_index}-${bin.section_index}-${bin.bin_index}`
+							)}
+					/>
+				{/each}
+			{/if}
+		{:else}
+			<div class="flex max-w-6xl flex-col gap-(--gap-panels)">
+				<BinsMaintenancePanel
 					csvUrl={currentContentsCsvUrl()}
 					{homing}
 					emptyBusy={hasClearingKey('empty-all')}
@@ -853,173 +969,96 @@
 							'reset-all'
 						)}
 				/>
-			{/snippet}
-		</PageHeader>
 
-		<BinLayoutSection baseUrl={baseUrl()} profileId={activeProfileId} profileName={activeProfileName} />
+				<BinLayoutSection baseUrl={baseUrl()} profileId={activeProfileId} profileName={activeProfileName} />
 
-		<Panel flush>
-			<div class="divide-y divide-line">
-				<SettingRow
-					label="Allow multiple categories per bin"
-					help="When every bin already has an assignment, keep sorting new categories by combining them into existing bins (least-loaded first) instead of sending them to the discard passthrough."
-				>
-					<Switch
-						checked={allowMultiCategory}
-						label="Allow multiple categories per bin"
-						disabled={savingMultiCategory}
-						onchange={() => void toggleMultiCategory()}
+				<Panel flush>
+					<div class="divide-y divide-line">
+						<SettingRow
+							label="Allow multiple categories per bin"
+							help="When every bin already has an assignment, keep sorting new categories by combining them into existing bins (least-loaded first) instead of sending them to the discard passthrough."
+						>
+							<Switch
+								checked={allowMultiCategory}
+								label="Allow multiple categories per bin"
+								disabled={savingMultiCategory}
+								onchange={() => void toggleMultiCategory()}
+							/>
+						</SettingRow>
+						<SettingRow
+							label="Auto-assign bins"
+							help="Ranks the active profile's categories by how many recently sorted pieces hit them, then fills bins biggest first: the larger bottom bins get the highest-volume categories. Overwrites current normal-bin assignments; not-in-inventory bins are left alone."
+							below={autoAssignResult ? autoAssignNote : undefined}
+						>
+							<Button loading={autoAssignBusy} onclick={() => void runAutoAssign(false)}>
+								{autoAssignBusy ? 'Assigning…' : 'Auto-assign'}
+							</Button>
+							<Button loading={autoAssignBusy} onclick={() => void runAutoAssign(true)}>
+								{autoAssignBusy ? 'Assigning…' : 'Auto-assign and overlap'}
+							</Button>
+						</SettingRow>
+					</div>
+				</Panel>
+
+				{#if !loading && layers.length > 0 && maxSectionCount() > 0}
+					<ColumnsPanel
+						sectionCount={maxSectionCount()}
+						{columnEnabled}
+						{sectionBusyKey}
+						pointingKey={pointingSectionKey}
+						toggleDisabled={homing || !!movingTo || hasAnyClearing() || sectionBusyKey !== null}
+						pointDisabled={homing || !!movingTo || pointingSectionKey !== null}
+						onToggleColumn={(sectionIndex, enabled) =>
+							void setSectionEnabled('column', enabled, { section_index: sectionIndex }, `col-${sectionIndex}`)}
+						onPointSection={(sectionIndex) => void pointAtSection(sectionIndex)}
 					/>
-				</SettingRow>
-				<SettingRow
-					label="Auto-assign bins"
-					help="Ranks the active profile's categories by how many recently sorted pieces hit them, then fills bins biggest first: the larger bottom bins get the highest-volume categories. Overwrites current normal-bin assignments; not-in-inventory bins are left alone."
-					below={autoAssignResult ? autoAssignNote : undefined}
-				>
-					<Button loading={autoAssignBusy} onclick={() => void runAutoAssign(false)}>
-						{autoAssignBusy ? 'Assigning…' : 'Auto-assign'}
-					</Button>
-					<Button loading={autoAssignBusy} onclick={() => void runAutoAssign(true)}>
-						{autoAssignBusy ? 'Assigning…' : 'Auto-assign and overlap'}
-					</Button>
-				</SettingRow>
+				{/if}
+
+				{#if !loading && layers.length > 0}
+					<LayerMaintenancePanel
+						{layers}
+						emptyBusyFor={(layerIndex) => hasClearingKey(`empty-layer-${layerIndex}`)}
+						resetBusyFor={(layerIndex) => hasClearingKey(`reset-layer-${layerIndex}`)}
+						niiBusyFor={(layerIndex) => niiBusyLayer === layerIndex}
+						clearDisabledFor={(layerIndex) =>
+							homing ||
+							!!movingTo ||
+							isGlobalClearing() ||
+							isLayerClearing(layerIndex) ||
+							togglingLayerKey !== null}
+						niiDisabled={niiBusyLayer !== null}
+						onEmptyLayer={(layerIndex) =>
+							void runBinAction(
+								'contents/clear',
+								'layer',
+								{ layer_index: layerIndex },
+								`Please make sure layer ${layerIndex + 1} is physically empty first. This will mark all bins on that layer as emptied, but keep their assignments.`,
+								`empty-layer-${layerIndex}`
+							)}
+						onResetLayer={(layerIndex) =>
+							void runBinReset(
+								'layer',
+								layerIndex,
+								`Please make sure layer ${layerIndex + 1} is physically empty first. This will remove all learned assignments from that layer and mark its bins as empty.`,
+								`reset-layer-${layerIndex}`
+							)}
+						onToggleNii={(layerIndex, enabled) => void setLayerNotInInventory(layerIndex, enabled)}
+					/>
+
+					<DiscardBinCard
+						{layers}
+						{exitBin}
+						saving={savingExitBin}
+						onSetExitBin={(layerIndex, sectionIndex, binIndex) =>
+							void setExitBin(layerIndex, sectionIndex, binIndex)}
+						onClearExitBin={() => void clearExitBin()}
+					/>
+				{/if}
 			</div>
-		</Panel>
-
-		{#if !loading && layers.length > 0 && maxSectionCount() > 0}
-			<ColumnsPanel
-				sectionCount={maxSectionCount()}
-				{columnEnabled}
-				{sectionBusyKey}
-				pointingKey={pointingSectionKey}
-				toggleDisabled={homing || !!movingTo || hasAnyClearing() || sectionBusyKey !== null}
-				pointDisabled={homing || !!movingTo || pointingSectionKey !== null}
-				onToggleColumn={(sectionIndex, enabled) =>
-					void setSectionEnabled('column', enabled, { section_index: sectionIndex }, `col-${sectionIndex}`)}
-				onPointSection={(sectionIndex) => void pointAtSection(sectionIndex)}
-			/>
-		{/if}
-
-		{#if statusMsg}<Alert tone="success">{statusMsg}</Alert>{/if}
-		{#if error}<Alert tone="danger">{error}</Alert>{/if}
-
-		{#if !loading && layers.length > 0}
-			<BinSearchBar bind:query={searchQuery} matchCount={searchMatchCount} totalBins={totalBinCount} />
-		{/if}
-
-		{#if loading}
-			<div class="flex flex-col gap-(--gap-panels)" aria-busy="true">
-				{#each Array(2) as _layerUnused}
-					<Panel>
-						<div class="mb-4 flex items-center justify-between gap-4">
-							<Skeleton class="h-5 w-40" />
-							<Skeleton class="h-6 w-16" />
-						</div>
-						<div class="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-6">
-							{#each Array(6) as _binUnused}
-								<div class="flex flex-col gap-2 rounded-control bg-well p-2.5">
-									<Skeleton class="h-5 w-3/4" />
-									<div class="grid grid-cols-4 gap-2">
-										{#each Array(4) as _thumbUnused}
-											<Skeleton class="aspect-square w-full" />
-										{/each}
-									</div>
-									<Skeleton class="h-4 w-16" />
-								</div>
-							{/each}
-						</div>
-					</Panel>
-				{/each}
-			</div>
-		{:else if layers.length === 0}
-			<EmptyState title="No storage layers are configured" />
-		{:else}
-			{#each layers as layer (layer.layer_index)}
-				{@const layerBusy = isLayerClearing(layer.layer_index)}
-				{@const layerIsActive = activeLayer === layer.layer_index}
-				<LayerPanel
-					{layer}
-					isActive={layerIsActive}
-					{layerBusy}
-					layerClearingLabel={layerClearingLabel(layer.layer_index)}
-					emptyBusy={hasClearingKey(`empty-layer-${layer.layer_index}`)}
-					resetBusy={hasClearingKey(`reset-layer-${layer.layer_index}`)}
-					niiBusy={niiBusyLayer === layer.layer_index}
-					niiDisabled={niiBusyLayer !== null}
-					controlsDisabled={homing || !!movingTo || hasAnyClearing() || togglingLayerKey !== null}
-					clearDisabled={homing || !!movingTo || isGlobalClearing() || layerBusy || togglingLayerKey !== null}
-					sectionToggleDisabled={homing || !!movingTo || hasAnyClearing() || sectionBusyKey !== null}
-					pointDisabled={homing || !!movingTo || pointingSectionKey !== null}
-					pointingKey={pointingSectionKey}
-					{contentsLoaded}
-					contentsFor={(bin) => contentsForBin(layer.layer_index, bin)}
-					setMetaFor={(bin) => assignedSetMeta(bin.category_ids)}
-					setProgressFor={(bin) => binSetProgress(bin.category_ids)}
-					isCurrentBin={(bin) => isCurrentBin(bin) && layerIsActive}
-					isMovingBin={(bin) => movingTo === `${layer.layer_index}-${bin.section_index}-${bin.bin_index}`}
-					isClearingBin={(bin) => isBinClearing(layer.layer_index, bin.section_index, bin.bin_index)}
-					binClearingLabel={(bin) => binClearingLabel(layer.layer_index, bin.section_index, bin.bin_index)}
-					sectionEnabled={(sectionIndex) => sectionEnabled(layer, sectionIndex)}
-					moveDisabled={!!movingTo || homing || hasAnyClearing()}
-					{searchActive}
-					searchMatch={(bin) => binMatchesSearch(layer.layer_index, bin)}
-					onToggleEnabled={(enabled) => void toggleLayerEnabled(layer.layer_index, enabled)}
-					onEmptyLayer={() =>
-						void runBinAction(
-							'contents/clear',
-							'layer',
-							{ layer_index: layer.layer_index },
-							`Please make sure layer ${layer.layer_index + 1} is physically empty first. This will mark all bins on that layer as emptied, but keep their assignments.`,
-							`empty-layer-${layer.layer_index}`
-						)}
-					onResetLayer={() =>
-						void runBinReset(
-							'layer',
-							layer.layer_index,
-							`Please make sure layer ${layer.layer_index + 1} is physically empty first. This will remove all learned assignments from that layer and mark its bins as empty.`,
-							`reset-layer-${layer.layer_index}`
-						)}
-					onToggleNii={(enabled) => void setLayerNotInInventory(layer.layer_index, enabled)}
-					onToggleBinNii={(bin, enabled) => void setBinNotInInventory(layer.layer_index, bin, enabled)}
-					onToggleSection={(sectionIndex, enabled) =>
-						void setSectionEnabled(
-							'section',
-							enabled,
-							{ layer_index: layer.layer_index, section_index: sectionIndex },
-							`sec-${layer.layer_index}-${sectionIndex}`
-						)}
-					onPointSection={(sectionIndex) => void pointAtSection(sectionIndex)}
-					onOpenDetails={(bin) => openBinDetails(layer.layer_index, bin)}
-					onMoveTo={(bin) => void moveToBin(layer.layer_index, bin.section_index, bin.bin_index)}
-					onEmptyBin={(bin) =>
-						void runBinAction(
-							'contents/clear',
-							'bin',
-							{ layer_index: layer.layer_index, section_index: bin.section_index, bin_index: bin.bin_index },
-							`Please make sure bin ${bin.global_index + 1} is physically empty first. This will mark the bin as emptied but keep its assignment.`,
-							`empty-bin-${layer.layer_index}-${bin.section_index}-${bin.bin_index}`
-						)}
-					onResetBin={(bin) =>
-						void runBinAction(
-							'categories/clear',
-							'bin',
-							{ layer_index: layer.layer_index, section_index: bin.section_index, bin_index: bin.bin_index },
-							`Please make sure bin ${bin.global_index + 1} is physically empty first. This will remove the learned assignment for just this bin and mark it as empty.`,
-							`reset-bin-${layer.layer_index}-${bin.section_index}-${bin.bin_index}`
-						)}
-				/>
-			{/each}
-
-			<DiscardBinCard
-				{layers}
-				{exitBin}
-				saving={savingExitBin}
-				onSetExitBin={(layerIndex, sectionIndex, binIndex) => void setExitBin(layerIndex, sectionIndex, binIndex)}
-				onClearExitBin={() => void clearExitBin()}
-			/>
 		{/if}
 	</div>
 </AppShell>
+
 
 {#snippet autoAssignNote()}
 	<p class="px-3 py-2 text-sm text-ink-muted">{autoAssignResult}</p>
