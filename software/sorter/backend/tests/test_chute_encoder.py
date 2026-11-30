@@ -222,12 +222,12 @@ class ChuteEncoderHomingTests(unittest.TestCase):
         # Patch the timeout low so the test doesn't actually wait 15s.
         import subsystems.distribution.chute as chute_module
 
-        original_timeout = chute_module.HOME_TIMEOUT_MS
-        chute_module.HOME_TIMEOUT_MS = 10
+        original_timeout = chute_module.ENCODER_HOME_TIMEOUT_MS
+        chute_module.ENCODER_HOME_TIMEOUT_MS = 10
         try:
             self.assertFalse(chute.home())
         finally:
-            chute_module.HOME_TIMEOUT_MS = original_timeout
+            chute_module.ENCODER_HOME_TIMEOUT_MS = original_timeout
         self.assertFalse(chute.homed)
 
     def test_home_fails_when_firmware_reports_homing_failed(self) -> None:

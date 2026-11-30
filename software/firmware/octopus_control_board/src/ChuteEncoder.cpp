@@ -38,6 +38,10 @@ static const uint32_t INDEX_GAP_RATIO_DEN = 5; // i.e. 1.8x
 // below the ~170-transition spacing to the next revolution's real gap.
 static const uint32_t MIN_TRANSITIONS_BETWEEN_INDEX_EVENTS = 20;
 
+// Intervals not fed into the average after resetIntervalTracking(): the partial
+// one up to the first edge, and the first full one, still slow from standstill.
+static const uint8_t EDGES_SKIPPED_AFTER_RESET = 2;
+
 ChuteEncoder::ChuteEncoder(uint32_t pin_a, uint32_t pin_b) : _pin_a(pin_a), _pin_b(pin_b) {
 }
 
@@ -56,6 +60,7 @@ void ChuteEncoder::initialize() {
 void ChuteEncoder::resetIntervalTracking() {
     _avg_interval_us.store(0);
     _transitions_since_index = 0;
+    _edges_to_skip.store(EDGES_SKIPPED_AFTER_RESET);
     // See the long comment on this method in ChuteEncoder.h: without this,
     // the first transition after an idle period bootstraps the average from
     // an interval that includes however long the ring sat still, not the
@@ -89,6 +94,12 @@ void ChuteEncoder::handleEdge(bool from_sensor_a) {
     uint32_t interval = now - last; // wraps safely (unsigned)
     _last_edge_us.store(now);
 
+    if (_edges_to_skip.load() > 0) {
+        _edges_to_skip.fetch_sub(1);
+        _transitions_since_index++;
+        return;
+    }
+
     uint32_t avg = _avg_interval_us.load();
     bool is_outlier = avg > 0 && interval > (avg * INDEX_GAP_RATIO_NUM) / INDEX_GAP_RATIO_DEN;
     if (is_outlier && from_sensor_a && _transitions_since_index >= MIN_TRANSITIONS_BETWEEN_INDEX_EVENTS) {
@@ -96,6 +107,10 @@ void ChuteEncoder::handleEdge(bool from_sensor_a) {
         // designated reference sensor (A): the missing 72nd magnet. Latch
         // the event; don't let this abnormal interval drag the running
         // average up.
+        // Position first: the main loop reads it as soon as it sees the flag.
+        if (!_index_synced.load() && _position_source != nullptr) {
+            _position_at_index.store(_position_source->getPosition());
+        }
         _index_synced.store(true);
         _count_at_index.store(_count.load());
         _transitions_since_index = 0;

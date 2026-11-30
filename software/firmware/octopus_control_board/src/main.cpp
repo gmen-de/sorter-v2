@@ -114,15 +114,35 @@ static void ensure_stepper_hw_enabled(int i) {
 // Chute auto-home: on every (re-)init, drive the chute to the magnet ring's
 // index gap on its own, with no host involvement needed - the host only ever
 // needs to send absolute-angle moves afterward. Mirrors
-// subsystems/distribution/chute.py's _homeEncoder() (same speed, same
-// "stop fully, then zero" two-phase sequence), just running autonomously on
+// subsystems/distribution/chute.py's _homeEncoder(), running autonomously on
 // the ISR-driven motion timers instead of a host-side poll loop.
+//
+// The gap is found twice, once from each side; zero is the middle of the two
+// positions captured at the sightings, plus the home offset. Braking distance
+// and the sensors' switching lag cancel out, and a false sighting shows up as
+// two positions that don't belong together.
 // ---------------------------------------------------------------------------
 
 static const int CHUTE_STEPPER_CHANNEL = 0; // STEPPER_NAMES[0] == "chute_stepper", see hwcfg_octopus.h
-static const int32_t CHUTE_AUTO_HOME_SPEED = -1000; // matches chute.py's HOME_SPEED_MICROSTEPS_PER_SEC
+// Homing sets its own speed and acceleration, whatever the last move left.
+static const int32_t CHUTE_HOME_SPEED = 2000;
+static const uint32_t CHUTE_HOME_ACCEL = 5000;
+static const uint32_t CHUTE_HOME_MIN_SPEED = 16;
 static const uint8_t CHUTE_AUTO_HOME_IRUN = 16, CHUTE_AUTO_HOME_IHOLD = 4, CHUTE_AUTO_HOME_IHOLD_DELAY = 8;
-static const uint32_t CHUTE_AUTO_HOME_TIMEOUT_MS = 15000; // matches chute.py's HOME_TIMEOUT_MS
+static const uint32_t CHUTE_AUTO_HOME_TIMEOUT_MS = 30000; // below chute.py's ENCODER_HOME_TIMEOUT_MS
+// How far past the first sighting of the gap the chute goes before it turns
+// back. Must leave the encoder its 20-transition lockout (~850 usteps) after
+// accelerating again, and be well beyond CHUTE_HOME_MAX_GAP_DIFF so a latch at
+// the first chance after turning is rejected.
+static const int32_t CHUTE_HOME_OVERSHOOT_USTEPS = 1700;
+// Both sightings are of the same gap, so they lie close together (the two
+// sensors are 6 transitions, ~256 usteps, apart). Further apart than this, one
+// of them was not the gap.
+static const int32_t CHUTE_HOME_MAX_GAP_DIFF_USTEPS = 600;
+static const int32_t CHUTE_HOME_SEEK_BACK_LIMIT_USTEPS = 800; // past the first sighting
+// The zero is always approached from below, so gear backlash sits the same way.
+static const int32_t CHUTE_HOME_FINAL_APPROACH_USTEPS = 200;
+static const uint8_t CHUTE_HOME_MAX_ATTEMPTS = 3;
 // The encoder's index gap is only an electrical reference, not the
 // mechanically "correct" zero. Re-derived 2026-11-15 against the physical
 // 0 deg marker (yellow tape on the chute plate, true zero = that mark at
@@ -180,54 +200,153 @@ static uint32_t chute_random_stress_next() {
     return x;
 }
 
-static bool chute_auto_homing_active = false;  // still seeking the index gap
-static bool chute_auto_homing_stopping = false; // index seen, braking to a full stop
-static bool chute_auto_homing_correcting = false; // stopped at the gap, moving the fixed offset to the real zero
+enum ChuteHomePhase {
+    CHUTE_HOME_IDLE,
+    CHUTE_HOME_STARTING,      // waiting for a standstill before the first seek
+    CHUTE_HOME_SEEK_FIRST,    // towards negative, until the gap is seen
+    CHUTE_HOME_OVERSHOOT,     // carrying on past it
+    CHUTE_HOME_TURNING,       // braking before the turn
+    CHUTE_HOME_SEEK_BACK,     // towards positive, until the gap is seen again
+    CHUTE_HOME_BACK_STOPPING, // braking after the second sighting
+    CHUTE_HOME_PRE_POSITION,  // going below zero
+    CHUTE_HOME_CENTERING,     // final approach to zero
+    CHUTE_HOME_FAIL_STOPPING, // giving up, waiting for a standstill
+};
+static ChuteHomePhase chute_home_phase = CHUTE_HOME_IDLE;
+static int32_t chute_home_first_position = 0;
+static int32_t chute_home_zero_position = 0;
+static int32_t chute_home_gap_diff = 0; // second sighting minus first, for the host's log
+static uint8_t chute_home_attempts = 0;
+static uint32_t chute_home_saved_accel = 0, chute_home_saved_min_speed = 0, chute_home_saved_max_speed = 0;
 static bool chute_auto_homed = false;
 static bool chute_auto_homing_failed = false;
 static uint32_t chute_auto_home_start_ms = 0;
 
+static bool chute_homing_running() { return chute_home_phase != CHUTE_HOME_IDLE; }
+
 static void start_chute_auto_home() {
+    if (chute_homing_running()) return; // already on it
+    Stepper& stepper = steppers[CHUTE_STEPPER_CHANNEL];
     chute_auto_homed = false;
     chute_auto_homing_failed = false;
-    chute_auto_homing_stopping = false;
-    chute_auto_homing_correcting = false;
-    chute_encoder.clearIndexSynced();
-    chute_encoder.resetIntervalTracking();
+    chute_home_attempts = 0;
+    chute_home_gap_diff = 0;
+    chute_home_saved_accel = stepper.getAcceleration();
+    chute_home_saved_min_speed = stepper.getMinSpeed();
+    chute_home_saved_max_speed = stepper.getMaxSpeed();
     tmc_drivers[CHUTE_STEPPER_CHANNEL].setCurrent(CHUTE_AUTO_HOME_IRUN, CHUTE_AUTO_HOME_IHOLD, CHUTE_AUTO_HOME_IHOLD_DELAY);
     ensure_stepper_hw_enabled(CHUTE_STEPPER_CHANNEL);
-    steppers[CHUTE_STEPPER_CHANNEL].moveAtSpeed(CHUTE_AUTO_HOME_SPEED);
+    stepper.moveAtSpeed(0);
+    chute_home_phase = CHUTE_HOME_STARTING;
     chute_auto_home_start_ms = millis();
-    chute_auto_homing_active = true;
+}
+
+static void finish_chute_auto_home(bool ok) {
+    Stepper& stepper = steppers[CHUTE_STEPPER_CHANNEL];
+    stepper.setAcceleration(chute_home_saved_accel);
+    stepper.setSpeedLimits(chute_home_saved_min_speed, chute_home_saved_max_speed);
+    chute_auto_homed = ok;
+    chute_auto_homing_failed = !ok;
+    chute_home_phase = CHUTE_HOME_IDLE;
+}
+
+static void seek_chute_index(int32_t speed) {
+    chute_encoder.clearIndexSynced();
+    chute_encoder.resetIntervalTracking();
+    steppers[CHUTE_STEPPER_CHANNEL].moveAtSpeed(speed);
+}
+
+// From a standstill: set the homing motion parameters and look for the gap.
+static void begin_chute_home_attempt() {
+    Stepper& stepper = steppers[CHUTE_STEPPER_CHANNEL];
+    chute_home_attempts++;
+    stepper.setAcceleration(CHUTE_HOME_ACCEL);
+    stepper.setSpeedLimits(CHUTE_HOME_MIN_SPEED, CHUTE_HOME_SPEED);
+    seek_chute_index(-CHUTE_HOME_SPEED);
+    chute_home_phase = CHUTE_HOME_SEEK_FIRST;
+}
+
+// The two sightings did not match up: try again, or give up.
+static void retry_chute_home() {
+    if (chute_home_attempts >= CHUTE_HOME_MAX_ATTEMPTS) {
+        finish_chute_auto_home(false);
+        return;
+    }
+    begin_chute_home_attempt();
 }
 
 static void update_chute_auto_home() {
-    if (chute_auto_homing_correcting) {
-        if (steppers[CHUTE_STEPPER_CHANNEL].isStopped()) {
-            steppers[CHUTE_STEPPER_CHANNEL].setPosition(0);
-            chute_auto_homing_correcting = false;
-            chute_auto_homed = true;
-        }
-        return;
-    }
-    if (chute_auto_homing_stopping) {
-        if (steppers[CHUTE_STEPPER_CHANNEL].isStopped()) {
-            steppers[CHUTE_STEPPER_CHANNEL].moveSteps(chute_home_offset_usteps);
-            chute_auto_homing_stopping = false;
-            chute_auto_homing_correcting = true;
-        }
-        return;
-    }
-    if (!chute_auto_homing_active) return;
+    if (!chute_homing_running()) return;
+    Stepper& stepper = steppers[CHUTE_STEPPER_CHANNEL];
 
-    if (chute_encoder.isIndexSynced()) {
-        steppers[CHUTE_STEPPER_CHANNEL].moveAtSpeed(0); // starts braking; zeroed once isStopped()
-        chute_auto_homing_active = false;
-        chute_auto_homing_stopping = true;
-    } else if (millis() - chute_auto_home_start_ms > CHUTE_AUTO_HOME_TIMEOUT_MS) {
-        steppers[CHUTE_STEPPER_CHANNEL].moveAtSpeed(0);
-        chute_auto_homing_active = false;
-        chute_auto_homing_failed = true;
+    if (chute_home_phase != CHUTE_HOME_FAIL_STOPPING &&
+        millis() - chute_auto_home_start_ms > CHUTE_AUTO_HOME_TIMEOUT_MS) {
+        stepper.moveAtSpeed(0);
+        chute_home_phase = CHUTE_HOME_FAIL_STOPPING;
+        return;
+    }
+
+    switch (chute_home_phase) {
+        case CHUTE_HOME_STARTING:
+            if (stepper.isStopped()) begin_chute_home_attempt();
+            break;
+        case CHUTE_HOME_SEEK_FIRST:
+            if (chute_encoder.isIndexSynced()) {
+                chute_home_first_position = chute_encoder.getPositionAtIndex();
+                chute_home_phase = CHUTE_HOME_OVERSHOOT;
+            }
+            break;
+        case CHUTE_HOME_OVERSHOOT:
+            if (stepper.getPosition() <= chute_home_first_position - CHUTE_HOME_OVERSHOOT_USTEPS) {
+                stepper.moveAtSpeed(0);
+                chute_home_phase = CHUTE_HOME_TURNING;
+            }
+            break;
+        case CHUTE_HOME_TURNING:
+            if (stepper.isStopped()) {
+                seek_chute_index(CHUTE_HOME_SPEED);
+                chute_home_phase = CHUTE_HOME_SEEK_BACK;
+            }
+            break;
+        case CHUTE_HOME_SEEK_BACK:
+            if (chute_encoder.isIndexSynced()) {
+                chute_home_gap_diff = chute_encoder.getPositionAtIndex() - chute_home_first_position;
+                stepper.moveAtSpeed(0);
+                chute_home_phase = CHUTE_HOME_BACK_STOPPING;
+            } else if (stepper.getPosition() > chute_home_first_position + CHUTE_HOME_SEEK_BACK_LIMIT_USTEPS) {
+                chute_home_gap_diff = INT32_MAX; // not seen again
+                stepper.moveAtSpeed(0);
+                chute_home_phase = CHUTE_HOME_BACK_STOPPING;
+            }
+            break;
+        case CHUTE_HOME_BACK_STOPPING:
+            if (!stepper.isStopped()) break;
+            if (chute_home_gap_diff > CHUTE_HOME_MAX_GAP_DIFF_USTEPS ||
+                chute_home_gap_diff < -CHUTE_HOME_MAX_GAP_DIFF_USTEPS) {
+                retry_chute_home();
+                break;
+            }
+            chute_home_zero_position = chute_home_first_position + chute_home_gap_diff / 2 + chute_home_offset_usteps;
+            stepper.moveSteps(chute_home_zero_position - CHUTE_HOME_FINAL_APPROACH_USTEPS - stepper.getPosition());
+            chute_home_phase = CHUTE_HOME_PRE_POSITION;
+            break;
+        case CHUTE_HOME_PRE_POSITION:
+            if (stepper.isStopped()) {
+                stepper.moveSteps(chute_home_zero_position - stepper.getPosition());
+                chute_home_phase = CHUTE_HOME_CENTERING;
+            }
+            break;
+        case CHUTE_HOME_CENTERING:
+            if (stepper.isStopped()) {
+                stepper.setPosition(0);
+                finish_chute_auto_home(true);
+            }
+            break;
+        case CHUTE_HOME_FAIL_STOPPING:
+            if (stepper.isStopped()) finish_chute_auto_home(false);
+            break;
+        case CHUTE_HOME_IDLE:
+            break;
     }
 }
 
@@ -453,7 +572,7 @@ int dump_observability(char* buf, size_t buf_size) {
                             "\"chute_move_active\":%s,\"chute_move_failed\":%s,\"chute_step_active\":%s}",
                             HW_ID, diag_pins_len > 0 ? diag_pins_buf : "[]", led_gpios_buf,
                             chute_auto_homed ? "true" : "false",
-                            (chute_auto_homing_active || chute_auto_homing_stopping || chute_auto_homing_correcting) ? "true" : "false",
+                            chute_homing_running() ? "true" : "false",
                             chute_auto_homing_failed ? "true" : "false",
                             chute_move_active ? "true" : "false",
                             chute_move_failed ? "true" : "false",
@@ -984,9 +1103,7 @@ void CMDH_chute_encoder_get_raw_state(const BusMessage* msg, BusMessage* resp) {
 // that hasn't been through CHUTE_ENCODER.START_HOMING yet.
 static bool refuseMoveIfNotHomed(BusMessage* resp, const char* name) {
     if (chute_auto_homed) return false;
-    if (!chute_auto_homing_active && !chute_auto_homing_stopping && !chute_auto_homing_correcting) {
-        start_chute_auto_home();
-    }
+    start_chute_auto_home();
     resp->command |= 0x80;
     resp->payload_length =
         snprintf(reinterpret_cast<char*>(resp->payload), 246, "%s: not homed, homing started — retry shortly", name);
@@ -1096,6 +1213,15 @@ void CMDH_chute_start_homing(const BusMessage* msg, BusMessage* resp) {
     resp->payload_length = 0;
 }
 
+// How the last homing went: second sighting of the gap minus the first
+// (usteps, INT32_MAX if it was not seen again) and how many attempts it took.
+void CMDH_chute_get_homing_result(const BusMessage* msg, BusMessage* resp) {
+    (void)msg;
+    memcpy(resp->payload, &chute_home_gap_diff, sizeof(chute_home_gap_diff));
+    resp->payload[sizeof(chute_home_gap_diff)] = chute_home_attempts;
+    resp->payload_length = sizeof(chute_home_gap_diff) + 1;
+}
+
 void CMDH_chute_clear_homed(const BusMessage* msg, BusMessage* resp) {
     // Firmware is the one true owner of "homed" (chute_auto_homed) -
     // refuseMoveIfNotHomed() is what every move already checks. A stall or
@@ -1157,6 +1283,7 @@ const struct CommandTable chuteEncoderCmdTable = {
         {"CLEAR_HOMED", "", "", 0, VAL_chute_encoder_channel, CMDH_chute_clear_homed},
         {"START_RANDOM_STRESS", "iii", "", 12, VAL_chute_encoder_channel, CMDH_chute_start_random_stress},
         {"STOP_RANDOM_STRESS", "", "", 0, VAL_chute_encoder_channel, CMDH_chute_stop_random_stress},
+        {"GET_HOMING_RESULT", "", "iB", 0, VAL_chute_encoder_channel, CMDH_chute_get_homing_result},
     }}};
 
 // Table 4 (SERVO) is intentionally absent (nullptr) — servos are out of
@@ -1229,6 +1356,7 @@ void setup() {
 
     initialize_hardware();
     chute_encoder.initialize();
+    chute_encoder.setPositionSource(&steppers[CHUTE_STEPPER_CHANNEL]);
 
     stepgen_timer->setOverflow(STEP_TICK_RATE_HZ, HERTZ_FORMAT);
     stepgen_timer->attachInterrupt(stepgen_isr);

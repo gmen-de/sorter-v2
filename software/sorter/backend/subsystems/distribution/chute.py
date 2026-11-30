@@ -66,6 +66,9 @@ HOME_SPEED_MICROSTEPS_PER_SEC = -1000
 # The chute's moves start and end at this speed; they cruise at the operating speed.
 MIN_SPEED_MICROSTEPS_PER_SEC = 16
 HOME_TIMEOUT_MS = 15000
+# Encoder homing looks for the gap from both sides and retries; the firmware
+# gives up on its own after 30 s.
+ENCODER_HOME_TIMEOUT_MS = 35000
 
 
 @dataclass
@@ -681,8 +684,8 @@ class Chute:
         start = time.monotonic()
         status: dict = {}
         while True:
-            if (time.monotonic() - start) * 1000 > HOME_TIMEOUT_MS:
-                self.logger.error(f"Chute: encoder homing timed out after {HOME_TIMEOUT_MS}ms")
+            if (time.monotonic() - start) * 1000 > ENCODER_HOME_TIMEOUT_MS:
+                self.logger.error(f"Chute: encoder homing timed out after {ENCODER_HOME_TIMEOUT_MS}ms")
                 return False
             status = self.chute_encoder.get_homing_status()
             if status["failed"]:
@@ -692,12 +695,23 @@ class Chute:
                 break
             time.sleep(0.05)
         self._encoder_zero_count = self.chute_encoder.get_count()
+        self._logHomingResult()
         if not self._backoffToFirstBin():
             return False
         self.logger.info(f"Chute: encoder-homed successfully (zero_count={self._encoder_zero_count})")
         self._homed = True
         self.pieces_since_check = 0
         return True
+
+    def _logHomingResult(self) -> None:
+        # The difference should be nearly the same every time; a change in it
+        # points at the sensors or the magnet ring.
+        try:
+            gap_diff, attempts = self.chute_encoder.get_homing_result()
+        except Exception as exc:
+            self.logger.warning(f"Chute: no homing result (older firmware?): {exc}")
+            return
+        self.logger.info(f"Chute: index gap seen from both sides {gap_diff:+d} µsteps apart (attempts={attempts})")
 
     def _homeEndstop(self) -> bool:
         self.logger.info("Chute: homing via sensor")
