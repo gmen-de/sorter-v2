@@ -1,3 +1,4 @@
+import Bell from '@lucide/svelte/icons/bell';
 import Camera from '@lucide/svelte/icons/camera';
 import CircuitBoard from '@lucide/svelte/icons/circuit-board';
 import Cloud from '@lucide/svelte/icons/cloud';
@@ -101,6 +102,12 @@ export const hiveModelsNavItem: SettingsNavItem = {
 	href: '/settings/hive/models',
 	label: 'Local models',
 	icon: Cpu
+};
+
+export const notificationsNavItem: SettingsNavItem = {
+	href: '/settings/notifications',
+	label: 'Notifications',
+	icon: Bell
 };
 
 export const nextcloudNavItem: SettingsNavItem = {
@@ -292,6 +299,7 @@ export const settingsNavItems: SettingsNavEntry[] = [
 	generalNavItem,
 	networkingNavItem,
 	appearanceNavItem,
+	notificationsNavItem,
 	hiveNavItem,
 	dataNavItem,
 	nextcloudNavItem,
