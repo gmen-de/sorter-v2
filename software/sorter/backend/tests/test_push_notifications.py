@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from push_notifications import store, watcher, webpush
+from server.routers import push
+
+
+def test_encrypt_matches_the_rfc_8291_example() -> None:
+    body = webpush.encrypt(
+        b"When I grow up, I want to be a watermelon",
+        "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        "BTBZMqHH6r4Tts7J_aSIgg",
+        sender_key=webpush.privateKeyFromText("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"),
+        salt=webpush.b64decode("DGv6ra1nlYgDCS1FRnbzlw"),
+    )
+    assert webpush.b64encode(body) == (
+        "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6Tlz"
+        "AC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+    )
+
+
+def test_the_vapid_token_is_signed_by_the_machine_key() -> None:
+    private = webpush.newPrivateKeyText()
+    header = webpush.vapidHeader("https://push.example.net/send/abc", private, now=1000.0)
+    token, public = header.removeprefix("vapid t=").split(", k=")
+    head, claims, signature = token.split(".")
+    assert json.loads(webpush.b64decode(claims))["aud"] == "https://push.example.net"
+    raw = webpush.b64decode(signature)
+    key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), webpush.b64decode(public))
+    der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+    key.verify(der, f"{head}.{claims}".encode(), ec.ECDSA(hashes.SHA256()))
+
+
+def _snap(running=False, incident=None, error=None, full=()):
+    return watcher.Snapshot(running=running, incident=incident, hardware_error=error, full_bins=set(full))
+
+
+def _card(recovery: str | None = None) -> dict:
+    card = {"kind": "exit_stuck", "subject": "C4", "since": 1.0, "title": "Stuck", "todo": "Take it off."}
+    if recovery:
+        card["recovery"] = {"state": recovery}
+    return card
+
+
+def test_an_incident_is_told_once_after_it_has_waited() -> None:
+    d = watcher.Detector()
+    assert d.observe(0, _snap(incident=_card())) == []
+    assert [n.event for n in d.observe(9, _snap(incident=_card()))] == ["incident"]
+    assert d.observe(20, _snap(incident=_card())) == []
+
+
+def test_an_incident_the_machine_is_working_on_waits_until_it_gives_up() -> None:
+    d = watcher.Detector()
+    assert d.observe(0, _snap(incident=_card("running"))) == []
+    assert d.observe(60, _snap(incident=_card("running"))) == []
+    assert d.observe(61, _snap(incident=_card("failed"))) == []
+    assert len(d.observe(70, _snap(incident=_card("failed")))) == 1
+
+
+def test_a_stop_by_itself_is_told_and_the_operators_pause_is_not() -> None:
+    d = watcher.Detector()
+    d.observe(0, _snap(running=True))
+    d.observe(2, _snap())
+    assert [n.title for n in d.observe(8, _snap())] == ["Sorting stopped"]
+
+    d.observe(100, _snap(running=True))
+    d.operatorStopped(101)
+    d.observe(102, _snap())
+    assert d.observe(110, _snap()) == []
+
+
+def test_a_hardware_error_is_the_only_message_about_that_stop() -> None:
+    d = watcher.Detector()
+    d.observe(0, _snap(running=True))
+    error = {"title": "Control board link lost", "message": "Home the machine."}
+    assert [n.title for n in d.observe(2, _snap(error=error))] == ["Control board link lost"]
+    assert d.observe(20, _snap(error=error)) == []
+
+
+def test_a_stop_for_an_incident_is_left_to_the_incident_message() -> None:
+    d = watcher.Detector()
+    d.observe(0, _snap(running=True))
+    d.observe(2, _snap(incident=_card()))
+    stop = [n for n in d.observe(12, _snap(incident=_card())) if n.event == "stopped"]
+    assert [n.unless for n in stop] == ["incident"]
+
+
+def test_only_newly_full_bins_are_told() -> None:
+    d = watcher.Detector()
+    assert d.observe(0, _snap(full=[(0, 0, 0)])) == []
+    notices = d.observe(2, _snap(full=[(0, 0, 0), (1, 2, 3)]))
+    assert [(n.title, n.body) for n in notices] == [("Bin full", "Layer 2, section 3, bin 4")]
+    # Emptied and filled again counts as new.
+    d.observe(4, _snap())
+    assert len(d.observe(6, _snap(full=[(0, 0, 0)]))) == 1
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch) -> TestClient:
+    monkeypatch.setenv("LOCAL_STATE_DB_PATH", str(tmp_path / "local_state.sqlite"))
+    app = FastAPI()
+    app.include_router(push.router)
+    return TestClient(app)
+
+
+def _subscribe(client: TestClient, name: str, events: dict) -> None:
+    body = {"subscription": {"endpoint": f"https://push.example.net/{name}", "keys": {"p256dh": "p", "auth": "a"}}}
+    assert client.post("/api/push/subscribe", json={**body, "events": events}).status_code == 200
+
+
+def test_each_device_gets_what_it_asked_for_and_a_gone_one_is_dropped(client, monkeypatch) -> None:
+    _subscribe(client, "all", {})
+    _subscribe(client, "bins-off", {"bin_full": False})
+    _subscribe(client, "gone", {})
+    sent: list[str] = []
+
+    def fake_send(subscription, message, key, *, ttl_s):
+        sent.append(subscription["endpoint"].rsplit("/", 1)[1])
+        return 410 if subscription["endpoint"].endswith("gone") else 201
+
+    monkeypatch.setattr(webpush, "send", fake_send)
+    store.notify("bin_full", {"title": "x"})
+    assert sent == ["all", "gone"]
+    assert [s["endpoint"].rsplit("/", 1)[1] for s in store.subscriptions()] == ["all", "bins-off"]
+
+    sent.clear()
+    store.notify("stopped", {"title": "x"}, unless="incident")
+    assert sent == []
+
+
+def test_the_key_stays_the_same(client) -> None:
+    first = client.get("/api/push/public-key").json()["public_key"]
+    assert client.get("/api/push/public-key").json()["public_key"] == first
+    assert len(webpush.b64decode(first)) == 65
+
+
+def test_a_plain_http_endpoint_is_refused(client) -> None:
+    body = {"subscription": {"endpoint": "http://10.0.0.1/x", "keys": {"p256dh": "p", "auth": "a"}}}
+    assert client.post("/api/push/subscribe", json=body).status_code == 400

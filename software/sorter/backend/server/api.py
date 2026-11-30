@@ -160,6 +160,7 @@ from server.routers.receipt_printer import router as receipt_printer_router
 from server.routers.studsphere import router as studsphere_router
 from server.routers.zones import router as zones_router
 from server.routers.nextcloud import router as nextcloud_router
+from server.routers.push import router as push_router
 
 app.include_router(hardware_router)
 app.include_router(steppers_router)
@@ -206,6 +207,7 @@ app.include_router(driver_temperatures_router)
 app.include_router(receipt_printer_router)
 app.include_router(studsphere_router)
 app.include_router(nextcloud_router)
+app.include_router(push_router)
 
 # ---------------------------------------------------------------------------
 # Lifecycle
@@ -259,6 +261,9 @@ async def onStartup() -> None:
     from studsphere_sync import getStudSphereSyncer
 
     getStudSphereSyncer().start()
+    from push_notifications.watcher import getPushWatcher
+
+    getPushWatcher().start()
 
 
 @app.on_event("shutdown")
@@ -273,6 +278,9 @@ async def onShutdown() -> None:
     from studsphere_sync import getStudSphereSyncer
 
     getStudSphereSyncer().stop()
+    from push_notifications.watcher import getPushWatcher
+
+    getPushWatcher().stop()
 
 
 # ---------------------------------------------------------------------------

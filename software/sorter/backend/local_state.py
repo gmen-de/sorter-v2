@@ -412,6 +412,24 @@ def set_api_keys(keys: dict[str, str] | None) -> None:
     _write_state(_STATE_KEY_API_KEYS, encrypted or None)
 
 
+def get_push_vapid_key() -> str | None:
+    value = _read_state("push_vapid_key")
+    return value if isinstance(value, str) else None
+
+
+def set_push_vapid_key(encrypted: str) -> None:
+    _write_state("push_vapid_key", encrypted)
+
+
+def get_push_subscriptions() -> list[dict[str, Any]]:
+    value = _read_state("push_subscriptions")
+    return value if isinstance(value, list) else []
+
+
+def set_push_subscriptions(subscriptions: list[dict[str, Any]]) -> None:
+    _write_state("push_subscriptions", subscriptions or None)
+
+
 def get_servo_states() -> dict[str, Any]:
     return _read_dict(_STATE_KEY_SERVO_STATES) or {}
 

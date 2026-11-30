@@ -451,6 +451,9 @@ def getState() -> StateResponse:
 def pause() -> CommandResponse:
     if shared_state.command_queue is None:
         raise HTTPException(status_code=500, detail="Command queue not initialized")
+    from push_notifications.watcher import getPushWatcher
+
+    getPushWatcher().noteOperatorStop()
     event = PauseCommandEvent(tag="pause", data=PauseCommandData())
     shared_state.command_queue.put(event)
     return CommandResponse(success=True)
