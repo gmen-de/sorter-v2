@@ -707,7 +707,7 @@ def get_bins_layout() -> Dict[str, Any]:
                 bin_out["not_in_inventory"] = False
 
     # Overlay the operator-configured EXIT bin, if any (see
-    # positioning.py's _exitBinAddress() for what it's for).
+    # subsystems/distribution/exit_bin.py for what it's for).
     exit_bin = get_exit_bin()
     for layer_out in layers_out:
         li = layer_out["layer_index"]
@@ -809,7 +809,7 @@ class ChuteBinCorrectionPayload(BaseModel):
 
 class ExitBinPayload(BaseModel):
     # layer_index None clears the override, going back to the open-bottom
-    # passthrough (see positioning.py's _exitBinAddress()).
+    # passthrough (see subsystems/distribution/exit_bin.py).
     layer_index: Optional[int] = None
     section_index: int = 0
     bin_index: int = 0
@@ -846,7 +846,7 @@ def set_exit_bin_route(payload: ExitBinPayload) -> Dict[str, Any]:
     bottom tray left for an unrouted piece (no matching bin, oversize, a
     double-feed bucket-hold, ...) to fall through; this gives positioning.py
     a real bin to route those to instead. See positioning.py's
-    _exitBinAddress()/_passthrough()."""
+    subsystems/distribution/exit_bin.py."""
     set_exit_bin(payload.layer_index, payload.section_index, payload.bin_index)
     return {"ok": True, "exit_bin": get_exit_bin()}
 

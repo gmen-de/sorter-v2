@@ -507,3 +507,41 @@ def test_a_ready_head_goes_out_alone_when_no_next_piece_comes() -> None:
     ch._ready_since = time.monotonic() - two_piece._HEAD_ALONE_AFTER_S - 1.0
     ch._maybeStartRotation()
     assert ch._phase == _Phase.EJECTING and ch._eject_target is head and ch._stage_target is None
+
+
+def test_stall_auto_clear_books_nothing_into_the_exit_bin() -> None:
+    transport = ClassificationChannelTransport()
+    shared = _mkShared(transport)
+    ch = _mkChannel(transport, shared)
+    obj = _positioned(transport, shared)
+    _addPiece(ch, 3, gap_to_exit=20.0, obj=obj, placed=True)
+    cleared = SimpleNamespace(cleared=True, output_deg_moved=144.0, reason="cleared")
+    address = SimpleNamespace(layer_index=2, section_index=3, bin_index=0)
+
+    with (
+        patch.object(two_piece, "configuredExitBin", return_value={}),
+        patch.object(two_piece, "aimAtExitBin", return_value=(address, None)),
+        patch.object(two_piece, "clearChannelByAdvancing", return_value=cleared),
+    ):
+        ch.attemptStallAutoClear(max_output_deg=720.0)
+
+    assert obj.destination_bin is None
+
+
+def test_stall_auto_clear_does_not_turn_while_the_exit_bin_cannot_catch() -> None:
+    transport = ClassificationChannelTransport()
+    shared = _mkShared(transport)
+    ch = _mkChannel(transport, shared)
+    obj = KnownObject()
+    _addPiece(ch, 3, gap_to_exit=20.0, obj=obj, placed=False)
+
+    with (
+        patch.object(two_piece, "configuredExitBin", return_value={}),
+        patch.object(two_piece, "aimAtExitBin", return_value=(None, "layer 3 is switched off")),
+        patch.object(two_piece, "clearChannelByAdvancing", side_effect=AssertionError("turned")),
+    ):
+        result = ch.attemptStallAutoClear(max_output_deg=720.0)
+
+    assert not result.cleared
+    assert list(ch._pieces) == [3]
+    assert obj.distributed_at is None

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { exitBinStore } from '$lib/stores/exitBin.svelte';
 	import { onDestroy, onMount } from 'svelte';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
@@ -399,7 +400,7 @@
 
 	function formatBin(bin: [unknown, unknown, unknown] | null | undefined): string {
 		if (!bin) return '—';
-		return `L${Number(bin[0]) + 1} · S${Number(bin[1]) + 1} · B${Number(bin[2]) + 1}`;
+		return exitBinStore.label(bin[0], bin[1], bin[2]);
 	}
 
 	function formatRole(role: string): string {
@@ -557,7 +558,7 @@
 
 	function formatSummaryBin(bin: PieceSummary['bin']): string {
 		if (!bin) return '—';
-		return `L${bin.x + 1} · S${bin.y + 1} · B${bin.z + 1}`;
+		return exitBinStore.label(bin.x, bin.y, bin.z);
 	}
 
 	// --- The top card ---------------------------------------------------------
@@ -654,7 +655,7 @@
 		// The live payload may not carry it once the piece is distributed; the
 		// machine's record does.
 		if (_summary?.bin) return formatSummaryBin(_summary.bin);
-		if (is_unknown || is_multi_drop) return 'discard bin';
+		if (piece?.distributed_at || is_unknown || is_multi_drop) return exitBinStore.name;
 		return '—';
 	}
 
@@ -845,6 +846,10 @@
 	let openPricing = $state(false);
 	let openTimeline = $state(false);
 	let openReclassify = $state(false);
+
+	$effect(() => {
+		exitBinStore.load();
+	});
 </script>
 
 <svelte:head>

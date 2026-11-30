@@ -8,6 +8,11 @@ from states.base_state import BaseState
 from subsystems.shared_variables import SharedVariables
 from .states import DistributionState
 from .chute import Chute, BinAddress
+from .exit_bin import (
+    EXIT_BIN_UNAVAILABLE_INCIDENT_KIND,
+    raiseExitBinIncident,
+    resolveExitBin,
+)
 from irl.bin_layout import DistributionLayout, Bin, extractCategories
 from irl.config import IRLInterface
 from global_config import GlobalConfig
@@ -414,12 +419,26 @@ class Positioning(BaseState):
         piece.distributing_at = time.time()
         piece.distribution_target_selected_at = piece.distributing_at
         piece.category_id = category_id
-        piece.destination_bin = (address.layer_index, address.section_index, address.bin_index)
+        # The exit bin is the discard: nothing that goes into it is booked to a
+        # bin, so it keeps no contents and counts nothing.
+        piece.destination_bin = (
+            None
+            if self._isExitBin(address)
+            else (address.layer_index, address.section_index, address.bin_index)
+        )
         piece.updated_at = time.time()
         self._piece = piece
         self.event_queue.put(knownObjectToEvent(piece))
         if not self.gc.disable_servos:
             self._door_servo_index = self._pending_door_layer_index
+
+    def _isExitBin(self, address: BinAddress) -> bool:
+        raw = _configuredExitBin()
+        return raw is not None and (raw["layer_index"], raw["section_index"], raw["bin_index"]) == (
+            address.layer_index,
+            address.section_index,
+            address.bin_index,
+        )
 
     def _startChuteMove(self) -> None:
         assert self._target_address is not None
@@ -742,32 +761,14 @@ class Positioning(BaseState):
         except Exception:
             pass
 
-    def _exitBinAddress(self) -> Optional[BinAddress]:
-        """The operator-configured EXIT bin (bin_layout_store.get_exit_bin()),
-        or None if none is configured or the configured one is no longer
-        usable (layer/section deleted or disabled, servo offline, chute
-        angle unreachable). Callers fall back to the open-bottom passthrough
-        in that case, same as before this existed."""
+    def _exitBin(self) -> tuple[Optional[BinAddress], Optional[str]]:
+        """The operator-configured EXIT bin and, when it cannot be used, why.
+        (None, None) when none is configured: the discard is then the chute's
+        open bottom."""
         raw = _configuredExitBin()
         if raw is None:
-            return None
-        layer_index = raw["layer_index"]
-        section_index = raw["section_index"]
-        bin_index = raw["bin_index"]
-        if layer_index >= len(self.layout.layers):
-            return None
-        layer = self.layout.layers[layer_index]
-        if not getattr(layer, "enabled", True) or not self._isLayerUsable(layer_index):
-            return None
-        if section_index >= len(layer.sections):
-            return None
-        section = layer.sections[section_index]
-        if not getattr(section, "enabled", True) or bin_index >= len(section.bins):
-            return None
-        address = BinAddress(layer_index, section_index, bin_index)
-        if not self.chute.isBinReachable(address):
-            return None
-        return address
+            return None, None
+        return resolveExitBin(raw, self.layout, self.chute, self._isLayerUsable)
 
     def _beginBinMove(self, piece, category_id: str, address: BinAddress) -> None:
         """Start routing ``piece`` toward ``address`` -- the shared tail end
@@ -817,16 +818,20 @@ class Positioning(BaseState):
         reason: str,
         occupancy_state: str,
     ) -> Optional[DistributionState]:
-        """Route a piece that has no real destination (no bin for its
-        category, oversize, a double-feed bucket-hold, ...). If the operator
-        has configured an EXIT bin, route there like any other bin — some
-        machines (e.g. with a slip ring through the center of the chute,
-        powering its free rotation) have no open bottom tray left for the
-        historical center-of-chute passthrough to fall through. Otherwise
-        fall back to that passthrough: open every usable door so the piece
-        falls straight to the bottom tray.
+        """Send a piece that has no real destination (no bin for its
+        category, oversize, a double-feed bucket-hold, ...) to the discard. A
+        configured EXIT bin is the discard: the piece is routed there like to
+        any other bin, and while that bin cannot be used the piece waits —
+        some machines have no open bottom left to fall through. Without one,
+        open every usable door so the piece falls to the bottom tray.
         """
-        exit_address = self._exitBinAddress()
+        exit_address, problem = self._exitBin()
+        if problem is not None:
+            self.logger.warning(f"Positioning: {reason} — the exit bin cannot be used: {problem}")
+            raiseExitBinIncident(self.gc, problem)
+            self._setOccupancyState("positioning.exit_bin_unavailable")
+            return DistributionState.IDLE
+        self._clearDistributionIncident(EXIT_BIN_UNAVAILABLE_INCIDENT_KIND)
         if exit_address is not None:
             self.logger.info(f"Positioning: {reason} — routing to the configured exit bin")
             self._beginBinMove(piece, category_id, exit_address)

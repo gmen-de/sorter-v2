@@ -13,6 +13,7 @@
 	import NoPieceImage from './pieces/NoPieceImage.svelte';
 	import { fetchPieceImageState, type DisplayImage } from './records/piece-images';
 	import { sortingProfileStore } from '$lib/stores/sortingProfile.svelte';
+	import { exitBinStore } from '$lib/stores/exitBin.svelte';
 	import { getBackendHttpBase, machineHttpBaseUrlFromWsUrl } from '$lib/backend';
 	import { fetchLegoColors, findLegoColor } from '$lib/pieces/colors';
 	import { onColor } from '$lib/theme';
@@ -60,6 +61,10 @@
 	function effectiveBase(): string {
 		return machineHttpBaseUrlFromWsUrl(ctx.machine?.url) ?? getBackendHttpBase();
 	}
+
+	$effect(() => {
+		exitBinStore.load(effectiveBase());
+	});
 
 	const machineId = $derived(ctx.machine?.identity?.machine_id ?? null);
 	const storePieces = $derived(pieceStore.entriesFor(machineId));
@@ -535,7 +540,7 @@
 	}
 
 	function formatBin(bin: [unknown, unknown, unknown]): string {
-		return `L${Number(bin[0]) + 1} · S${Number(bin[1]) + 1} · B${Number(bin[2]) + 1}`;
+		return exitBinStore.label(bin[0], bin[1], bin[2]);
 	}
 
 	function confidenceClass(conf: number): string {
@@ -695,7 +700,11 @@
 						requestFailed={Boolean(obj.request_failed)}
 					/>
 					<span class="num ml-auto shrink-0 text-sm text-ink-muted">
-						{obj.destination_bin ? `Discard ${formatBin(obj.destination_bin)}` : 'Discard bin'}
+						{!obj.destination_bin
+							? exitBinStore.name
+							: exitBinStore.is(...obj.destination_bin)
+								? formatBin(obj.destination_bin)
+								: `Discard ${formatBin(obj.destination_bin)}`}
 					</span>
 				</div>
 			</div>
@@ -867,12 +876,13 @@
 
 						{#if obj.destination_bin && phase === 'distributed'}
 							<span class="num ml-auto text-sm text-ink">
-								{is_unknown || is_multi_drop || is_too_big ? 'Discard ' : ''}{formatBin(
-									obj.destination_bin
-								)}
+								{(is_unknown || is_multi_drop || is_too_big) &&
+								!exitBinStore.is(...obj.destination_bin)
+									? 'Discard '
+									: ''}{formatBin(obj.destination_bin)}
 							</span>
-						{:else if phase === 'distributed' && (is_unknown || is_multi_drop || is_too_big)}
-							<span class="ml-auto text-sm text-ink-muted">Discard bin</span>
+						{:else if phase === 'distributed'}
+							<span class="ml-auto text-sm text-ink-muted">{exitBinStore.name}</span>
 						{/if}
 					</div>
 				</div>
@@ -929,7 +939,7 @@
 					</span>
 				</div>
 				{#if phase === 'distributed'}
-					<span class="ml-auto shrink-0 text-sm text-ink-muted">Discard bin</span>
+					<span class="ml-auto shrink-0 text-sm text-ink-muted">{exitBinStore.name}</span>
 				{/if}
 			</div>
 		</div>

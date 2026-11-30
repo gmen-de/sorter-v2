@@ -13,6 +13,7 @@
 	import PartImage from '$lib/components/ui/PartImage.svelte';
 	import Skeleton from '$lib/components/ui/Skeleton.svelte';
 	import { findLegoColor } from '$lib/pieces/colors';
+	import { exitBinStore } from '$lib/stores/exitBin.svelte';
 	import { near } from '$lib/records/near';
 	import type { PieceSummary } from '$lib/pieces';
 	import type { DisplayImage, ImageState } from './piece-images';
@@ -66,7 +67,7 @@
 	function formatBin(bin: PieceSummary['bin']): { text: string; title: string } | null {
 		if (!bin) return null;
 		return {
-			text: `L${bin.x + 1} · S${bin.y + 1} · B${bin.z + 1}`,
+			text: exitBinStore.label(bin.x, bin.y, bin.z),
 			title: `Layer ${bin.x + 1}, section ${bin.y + 1}, bin ${bin.z + 1} on the Bins page`
 		};
 	}
@@ -113,7 +114,15 @@
 	const shown = $derived(sorted.filter((img) => img.used));
 	const lego_color = $derived(findLegoColor(piece.color_id, piece.color_name));
 	const value = $derived(formatEstValue(piece.est_value));
-	const bin = $derived(formatBin(piece.bin));
+	$effect(() => {
+		exitBinStore.load(endpointBase);
+	});
+
+	// A piece that has no bin and was not lost on the way went to the discard.
+	const bin = $derived(
+		formatBin(piece.bin) ??
+			(piece.dead ? null : { text: exitBinStore.name, title: 'Not sorted into a bin' })
+	);
 	const when = $derived(formatWhen(piece.seen_at));
 	const crops = $derived(shown.length > PLACES ? shown.slice(0, PLACES - 1) : shown);
 	// Never identified (a double feed, a piece lost on the way): no part to show

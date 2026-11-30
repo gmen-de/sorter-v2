@@ -15,11 +15,13 @@ from defs.known_object import (
 from piece_cycles import CycleRecorder
 from runtime_stats import C4_WAITING_FOR_CHUTE, C4_WAITING_FOR_PIECE
 from subsystems.classification_channel.five_sector_platter import C4FiveSectorPlatter
+from subsystems.distribution.exit_bin import aimAtExitBin, configuredExitBin, raiseExitBinIncident
 
 from .. import crop_quality
 from .base import Rev01BaseState
 from .channel_clear import (
     ChannelClearResult,
+    channelOccupied,
     clearChannelByAdvancing,
 )
 from . import aim_trace
@@ -501,24 +503,36 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         """Forced recovery for a wedged channel: rotate forward (occupancy-checked,
         blocking) until perception sees the channel empty or the budget runs out.
 
-        The sweep opens every layer door first (``clearChannelByAdvancing``), so
-        the whole channel — the piece the chute was aimed for plus anything else
-        riding the platter — goes to the bottom bucket. Nothing here has been
-        routed piece-by-piece, and letting an unrouted mixture drop into a
-        customer's sorted bin is worse than losing it to the bucket. A placed
-        head whose chute is already aimed is still committed to distribution
-        first (so distribution doesn't wedge waiting for a drop that a forced
-        rotation already performed), but its bin is cleared so the record says
-        where it actually went. The rest have their in-flight objects abandoned,
-        and anything still in distribution's slot is withdrawn."""
+        The whole channel — the piece the chute was aimed for plus anything else
+        riding the platter — goes to the discard: the exit bin when one is set,
+        otherwise the bucket under open doors (``clearChannelByAdvancing``).
+        Nothing here has been routed piece-by-piece, and letting an unrouted
+        mixture drop into a customer's sorted bin is worse. An exit bin that
+        cannot catch stops the sweep before anything moves or is recorded. A
+        placed head whose chute is already aimed is still committed to
+        distribution first (so distribution doesn't wedge waiting for a drop
+        that a forced rotation already performed), but with no bin: neither
+        the bucket nor the exit bin is booked. The rest have their in-flight
+        objects abandoned, and anything still in distribution's slot is
+        withdrawn."""
+        where = "the bucket"
+        raw_exit = configuredExitBin()
+        if raw_exit is not None and channelOccupied(self.gc) is not False:
+            address, problem = aimAtExitBin(self.gc, self.irl, raw_exit)
+            if address is None:
+                self.logger.warning(
+                    f"{LOG_TAG} stall auto-clear: not turning, the exit bin cannot be used: {problem}"
+                )
+                raiseExitBinIncident(self.gc, problem or "unknown reason")
+                return ChannelClearResult(False, True, 0.0, "exit_bin_unavailable")
+            where = "the exit bin"
         placed = self._pendingPlacedPiece()
         if placed is not None and self._headReady(placed):
             obj = placed.known_object
             if obj is not None and obj.destination_bin is not None:
                 self.logger.warning(
                     f"{LOG_TAG} stall auto-clear: placed head track={placed.track_id} was aimed at "
-                    f"bin {obj.destination_bin}, but the sweep runs with the doors open — "
-                    f"recording it as a bucket passthrough"
+                    f"bin {obj.destination_bin}, but the sweep goes to {where}"
                 )
                 obj.destination_bin = None
                 obj.updated_at = time.time()
@@ -526,7 +540,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 obj,
                 "swept",
                 "The classification channel stopped making progress, so the machine turned it "
-                "with every door open to clear it; this piece went to the bucket, not its bin.",
+                f"to clear it; this piece went to {where}, not its bin.",
             )
             self._commitToDistribution(placed)
             self.logger.info(
@@ -548,7 +562,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                     tp.known_object,
                     "swept",
                     "The classification channel stopped making progress, so the machine turned "
-                    "it with every door open to clear it; this piece went to the bucket.",
+                    f"it to clear it; this piece went to {where}.",
                 )
                 try:
                     tp.worker.abandonInFlightObject(
@@ -570,8 +584,8 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             self._multi_drop_streak = 0
             self._multi_drop_last_ts = -1.0
             self._cycles.drop()
-            # The sweep ran with every door open and emptied the channel, so no
-            # loose piece is left to protect the bins from.
+            # The sweep emptied the channel into the discard, so no loose piece
+            # is left to protect the bins from.
             self._releaseBucket("stall auto-clear emptied the channel")
             self._enterPhase(_Phase.WAITING)
         return result
