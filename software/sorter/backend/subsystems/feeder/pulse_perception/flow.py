@@ -314,15 +314,23 @@ class PulsePerceptionFeeding(BaseState):
         # held.check() can never see -- it sits right at the frame's edge,
         # where the channel above hands off, and _atEdge skips it) keeps
         # in_drop true while it is still mostly on the channel above, so that
-        # channel never feeds again and the zone never clears either. First
-        # let the channel above push through anyway (DROP_ZONE_PUSH_THROUGH);
-        # only once that has also had its own, longer chance does this open
-        # the same incident/recovery a trackable stuck piece would. A channel
-        # already reported by the per-track watch above returned by now, so
-        # this only ever runs when that path had nothing to catch.
+        # channel never feeds again and the zone never clears either. A
+        # channel already reported by the per-track watch above returned by
+        # now, so this only ever runs when that path had nothing to catch.
+        #
+        # Only C1 is safe to push through a deadlock blind (DROP_ZONE_
+        # PUSH_THROUGH_S): it feeds loose bulk material with no zones of its
+        # own, so a bit more of it landing on C2 is harmless. C2 feeding C3
+        # meters single pieces into the classification hand-off -- forcing it
+        # through risks shoving a second piece in right behind the first, a
+        # double-feed into classification rather than just a crowded C2.
+        # C3's deadlock goes straight to the same incident/recovery a
+        # trackable stuck piece would (_reportDropStuck).
         for channel, state in ((3, c3), (2, c2)):
             above = channel - 1
-            if not state.in_drop or self._dropZoneCount(state) >= 2:
+            push_through_eligible = above == 1
+            cleared = not state.in_drop or (push_through_eligible and self._dropZoneCount(state) >= 2)
+            if cleared:
                 self._drop_stuck_since[channel] = None
                 self._drop_push_through[above] = False
                 continue
@@ -331,10 +339,10 @@ class PulsePerceptionFeeding(BaseState):
                 self._drop_stuck_since[channel] = now_mono
                 continue
             stuck_s = now_mono - since
-            if stuck_s < DROP_ZONE_DEADLOCK_S:
+            if push_through_eligible and stuck_s < DROP_ZONE_DEADLOCK_S + DROP_ZONE_PUSH_THROUGH_S:
+                self._drop_push_through[above] = stuck_s >= DROP_ZONE_DEADLOCK_S
                 continue
-            if stuck_s < DROP_ZONE_DEADLOCK_S + DROP_ZONE_PUSH_THROUGH_S:
-                self._drop_push_through[above] = True
+            if stuck_s < DROP_ZONE_DEADLOCK_S:
                 continue
             self._drop_push_through[above] = False
             if self._reportDropStuck(channel, cfg):
@@ -384,11 +392,7 @@ class PulsePerceptionFeeding(BaseState):
             gate2 = self._gate(2, cfg)
             if gate2.observe(c2, now_mono):
                 self._noteFall(2, gate2)
-            # Normally "clear" waits for c3.in_drop itself to go false; once
-            # that gate has deadlocked long enough (a long piece from C2 still
-            # reads in C3's drop zone while mostly on C2 itself), push through
-            # anyway (see DROP_ZONE_DEADLOCK_S above).
-            c3_drop_clear = not c3.in_drop or self._drop_push_through.get(2, False)
+            c3_drop_clear = not c3.in_drop
             gate2_open = gate2.exitAllowed(now_mono)
             c3_has_room = self._hasRoom(3, c3, cfg.ch3_max_pieces)
             action = feederChannelAction(
