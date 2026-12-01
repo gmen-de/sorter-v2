@@ -58,13 +58,28 @@ MIN_MOVE_SPEED_USTEPS_PER_S = 16
 # takes effect live without a restart, without hammering the filesystem.
 _CONFIG_TTL_S = 1.0
 
-# in_drop staying true this long with no trackable piece behind it (held.py's
-# HeldPieces.check() never sees it: the piece sits at the very edge of the
-# frame, where the channel above hands off, and _atEdge skips it) is the same
-# problem _reportHeld catches, just invisible to it. Comfortably longer than
-# LANDING_HELD_S so a legitimately tracked piece's own, faster path gets first
-# chance to catch and report it.
-UNTRACKED_DROP_STUCK_S = 15.0
+# A long piece (e.g. a 1x8 plate) can still be mostly on the channel above
+# while its far end already reads in this channel's drop zone -- the normal
+# gate ("the channel above waits for this channel's drop zone to clear")
+# then deadlocks forever: this channel can't move a piece that isn't on its
+# own rotor yet, and the channel above won't feed because it thinks the drop
+# zone is still occupied. in_drop staying continuously true this long is the
+# signal to stop trusting that gate. Comfortably longer than LANDING_HELD_S
+# so a legitimately tracked, genuinely stuck piece's own, faster path (held.py)
+# gets first chance to catch and report it.
+DROP_ZONE_DEADLOCK_S = 30.0
+# Once deadlocked, let the channel above push through anyway for up to this
+# much longer, watching for a second piece to appear in the drop zone (the
+# long piece has fully passed and whatever follows it is now the new, real
+# occupant) or for the zone to clear outright. Comfortably longer than one
+# piece's own length should ever take to clear at normal feed speed; past
+# this it is more likely a genuine jam than a long piece passing through, so
+# it escalates to the same piece_held incident/recovery a trackable stuck
+# piece would (_reportDropStuck).
+DROP_ZONE_PUSH_THROUGH_S = 30.0
+# zone_code for a piece in the drop zone (held.py/ordered_tracker.py's own
+# _DROP_ZONE; not shared as a named constant across these modules).
+_DROP_ZONE_CODE = 1
 
 
 class PulsePerceptionFeeding(BaseState):
@@ -98,9 +113,13 @@ class PulsePerceptionFeeding(BaseState):
         # in the drop zone. Drives the C2/C3 drop-zone occupancy latch.
         self._drop_seen_at: dict[int, float] = {}
         # Per-channel monotonic timestamp of when in_drop last turned true,
-        # cleared the moment it turns false. Drives the untracked-stuck fallback
-        # below (UNTRACKED_DROP_STUCK_S).
+        # cleared the moment it turns false. Drives the drop-zone-deadlock
+        # handling below (DROP_ZONE_DEADLOCK_S).
         self._drop_stuck_since: dict[int, float | None] = {}
+        # Channels (keyed by the channel ABOVE the deadlocked one: 1 for C2,
+        # 2 for C3) currently allowed to push through their own downstream's
+        # drop-zone gate because that gate has been deadlocked long enough.
+        self._drop_push_through: dict[int, bool] = {}
         # One piece in the opening at a time (exit_step.py): when each channel's
         # last move ends (wall clock, like a frame's time), the forward stroke a
         # shake still owes, and the back-offs and shakes made for the lead.
@@ -291,23 +310,33 @@ class PulsePerceptionFeeding(BaseState):
                 ):
                     self._held.turned(turn, now_mono)
 
-        # Fallback for a piece held.check() can never see: one sitting right at
-        # the frame's edge (where the channel above hands off) keeps in_drop
-        # true without ever becoming a trackable piece there (_atEdge skips
-        # it), so it would otherwise hold C1 (or C2, for C3) forever with no
-        # incident and no recovery attempt. Independent of the per-track watch
-        # above: a channel that already got reported there returned by now, so
-        # this only ever fires when that path had nothing to catch.
+        # Fallback for the drop-zone gate deadlocking: a long piece (or one
+        # held.check() can never see -- it sits right at the frame's edge,
+        # where the channel above hands off, and _atEdge skips it) keeps
+        # in_drop true while it is still mostly on the channel above, so that
+        # channel never feeds again and the zone never clears either. First
+        # let the channel above push through anyway (DROP_ZONE_PUSH_THROUGH);
+        # only once that has also had its own, longer chance does this open
+        # the same incident/recovery a trackable stuck piece would. A channel
+        # already reported by the per-track watch above returned by now, so
+        # this only ever runs when that path had nothing to catch.
         for channel, state in ((3, c3), (2, c2)):
-            if not state.in_drop:
+            above = channel - 1
+            if not state.in_drop or self._dropZoneCount(state) >= 2:
                 self._drop_stuck_since[channel] = None
+                self._drop_push_through[above] = False
                 continue
             since = self._drop_stuck_since.get(channel)
             if since is None:
                 self._drop_stuck_since[channel] = now_mono
                 continue
-            if now_mono - since < UNTRACKED_DROP_STUCK_S:
+            stuck_s = now_mono - since
+            if stuck_s < DROP_ZONE_DEADLOCK_S:
                 continue
+            if stuck_s < DROP_ZONE_DEADLOCK_S + DROP_ZONE_PUSH_THROUGH_S:
+                self._drop_push_through[above] = True
+                continue
+            self._drop_push_through[above] = False
             if self._reportDropStuck(channel, cfg):
                 self._publishChannelStatus(channel, None, None, held=True)
                 return
@@ -355,7 +384,11 @@ class PulsePerceptionFeeding(BaseState):
             gate2 = self._gate(2, cfg)
             if gate2.observe(c2, now_mono):
                 self._noteFall(2, gate2)
-            c3_drop_clear = not c3.in_drop
+            # Normally "clear" waits for c3.in_drop itself to go false; once
+            # that gate has deadlocked long enough (a long piece from C2 still
+            # reads in C3's drop zone while mostly on C2 itself), push through
+            # anyway (see DROP_ZONE_DEADLOCK_S above).
+            c3_drop_clear = not c3.in_drop or self._drop_push_through.get(2, False)
             gate2_open = gate2.exitAllowed(now_mono)
             c3_has_room = self._hasRoom(3, c3, cfg.ch3_max_pieces)
             action = feederChannelAction(
@@ -383,10 +416,11 @@ class PulsePerceptionFeeding(BaseState):
 
         if cfg.enable_ch1:
             # C1 has no exit zone of its own; it just advances unless C2's drop
-            # zone is occupied.
+            # zone is occupied -- unless that gate has deadlocked long enough
+            # to push through anyway (see DROP_ZONE_DEADLOCK_S above).
             stepper = self.irl.c_channel_1_rotor_stepper
             if (
-                c1Action(c2) == Action.ADVANCE
+                (c1Action(c2) == Action.ADVANCE or self._drop_push_through.get(1, False))
                 and self._hasRoom(2, c2, cfg.ch2_max_pieces)
                 and not self._busy(stepper)
             ):
@@ -441,6 +475,18 @@ class PulsePerceptionFeeding(BaseState):
         self._channel_status[channel] = status
         self.gc.runtime_stats.observeStateTransition(f"feeder_ch{channel}", prev, status)
 
+    def _dropZoneCount(self, state) -> int:
+        """How many pieces this frame reports in the channel's drop zone --
+        2+ is this module's signal that a piece previously stuck there (long
+        enough to read as deadlocked) has fully passed: something new is now
+        behind it. Counts whatever pieces() reports regardless of track id or
+        edge position, unlike held.py's watch (a long piece spanning the
+        frame's edge is exactly the case this has to see past)."""
+        return sum(
+            1 for p in getattr(state, "pieces", ()) or ()
+            if int(getattr(p, "zone_code", 0) or 0) == _DROP_ZONE_CODE
+        )
+
     def _frameSize(self, channel: int) -> tuple[int, int] | None:
         perception_service = getattr(self.gc, "perception_service", None)
         channel_def = perception_service.channels().get(channel) if perception_service else None
@@ -484,9 +530,10 @@ class PulsePerceptionFeeding(BaseState):
 
     def _reportDropStuck(self, channel: int, cfg: PulsePerceptionConfig) -> bool:
         """Like _reportHeld, for a piece held.check() never sees: in_drop has
-        stayed true for UNTRACKED_DROP_STUCK_S with no tracked piece behind
-        it, because it sits right at the frame's edge where the channel above
-        hands off. Same incident, same recovery procedure, minus the box
+        stayed true through both DROP_ZONE_DEADLOCK_S and the push-through
+        window (DROP_ZONE_PUSH_THROUGH_S) with no second piece ever showing up
+        behind it -- more likely a genuine jam than a long piece passing
+        through by now. Same incident, same recovery procedure, minus the box
         there is none of to highlight or judge by — freed once in_drop clears
         instead of once a specific piece's box empties."""
         import incidents
