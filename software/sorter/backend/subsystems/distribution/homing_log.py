@@ -17,6 +17,10 @@ import db
 
 # The same limit the position check calls lost steps (0.75° of chute).
 SHIFT_LIMIT_USTEPS = 16
+# How many earlier homings say what the usual gap difference is, and how few
+# are too few to say.
+USUAL_GAP_FROM = 50
+USUAL_GAP_NEEDS = 5
 
 
 def _createTables(conn: sqlite3.Connection) -> None:
@@ -52,12 +56,30 @@ def recordHoming(
         conn.commit()
 
 
+def usualGapDiff() -> int | None:
+    """The usual difference between the two sides' sightings of the index gap:
+    the median of the latest homings, rejected ones included, so that a lasting
+    change of the ring or the sensors becomes the usual one in time. None while
+    there are too few to tell."""
+    with db.connect(_createTables) as conn:
+        rows = conn.execute(
+            # The firmware reports INT32_MAX when it did not see the gap again.
+            "SELECT gap_diff_usteps FROM chute_homings "
+            "WHERE gap_diff_usteps IS NOT NULL AND ABS(gap_diff_usteps) < 10000 "
+            "ORDER BY id DESC LIMIT ?",
+            (USUAL_GAP_FROM,),
+        ).fetchall()
+    if len(rows) < USUAL_GAP_NEEDS:
+        return None
+    return int(statistics.median_low([r["gap_diff_usteps"] for r in rows]))
+
+
 def summary(limit: int = 20) -> dict[str, Any]:
     """All homings so far, evaluated, and the latest ones, newest first."""
     with db.connect(_createTables) as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM chute_homings ORDER BY id DESC").fetchall()]
     shifts = [r["shift_usteps"] for r in rows if r["ok"] and r["shift_usteps"] is not None]
-    # A failed attempt has no usable difference between the two sightings.
+    # A failed or rejected homing's difference is not the ring's own.
     gaps = [r["gap_diff_usteps"] for r in rows if r["ok"] and r["gap_diff_usteps"] is not None]
     return {
         "homings": len(rows),

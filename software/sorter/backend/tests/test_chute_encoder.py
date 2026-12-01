@@ -170,6 +170,37 @@ def _isolated_state_db(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_STATE_DB_PATH", str(tmp_path / "state.sqlite"))
 
 
+class ChuteHomingGapCheckTests(unittest.TestCase):
+    def _chute(self, gaps: list[int]) -> Chute:
+        """A chute whose homings report these gap differences, after five at 34."""
+        from subsystems.distribution.homing_log import recordHoming
+
+        for _ in range(5):
+            recordHoming(True, 0, 34, 1, 6.0, 0)
+        encoder = _FakeChuteEncoder(stepper=_FakeStepper())
+        results = iter(gaps)
+        encoder.get_homing_result = lambda: (next(results), 1, 0)
+        chute = Chute(
+            _fake_gc(), _FakeStepper(), None, _empty_layout(), chute_encoder=encoder,
+            first_section_offset_deg=0.0, section_width_deg=0.0,
+        )
+        return chute
+
+    def test_a_homing_with_the_gap_elsewhere_is_done_again(self) -> None:
+        chute = self._chute([136, -33, 35])
+
+        self.assertTrue(chute.home())
+        self.assertEqual(3, chute.chute_encoder.start_homing_calls)
+
+    def test_it_gives_up_and_stays_unhomed(self) -> None:
+        chute = self._chute([136] * 5)
+        chute.chute_encoder.clear_homed = lambda: None
+
+        self.assertFalse(chute.home())
+        self.assertFalse(chute.homed)
+        self.assertEqual(5, chute.chute_encoder.start_homing_calls)
+
+
 class ChuteMoveLogTests(unittest.TestCase):
     def _chute(self) -> Chute:
         stepper = _FakeStepper()

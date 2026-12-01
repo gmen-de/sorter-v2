@@ -449,7 +449,7 @@
 			<p class="text-sm text-ink-muted">No homing recorded yet.</p>
 		{:else}
 			<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-				<Stat label="Homings (failed)" value={`${homings.homings} (${homings.failed})`} />
+				<Stat label="Homings (rejected or failed)" value={`${homings.homings} (${homings.failed})`} />
 				<Stat label="Largest shift" value={signed(homings.largest_shift_usteps)} />
 				<Stat
 					label={`Over ${homings.limit_usteps} µsteps`}
@@ -479,10 +479,10 @@
 						{#each homings.recent as h (h.id)}
 							<tr class="border-t border-line">
 								<td class="num py-1 pr-3">{new Date(h.homed_at * 1000).toLocaleTimeString()}</td>
-								<td class="py-1 pr-3">{h.ok ? 'Homed' : 'Failed'}</td>
+								<td class="py-1 pr-3">{h.ok ? 'Homed' : Math.abs(h.gap_diff_usteps ?? 1e9) < 10000 ? 'Rejected' : 'Failed'}</td>
 								<td class="num py-1 pr-3">{h.pieces ?? '--'}</td>
 								<td class="num py-1 pr-3">{signed(h.shift_usteps)} {h.shift_usteps === null ? '' : `(${deg(h.shift_usteps)})`}</td>
-								<td class="num py-1 pr-3">{h.ok ? signed(h.gap_diff_usteps) : '--'}</td>
+								<td class="num py-1 pr-3">{Math.abs(h.gap_diff_usteps ?? 1e9) < 10000 ? signed(h.gap_diff_usteps) : '--'}</td>
 								<td class="num py-1 pr-3">{h.attempts ?? '--'}</td>
 								<td class="num py-1">{h.duration_s ?? '--'}</td>
 							</tr>

@@ -71,6 +71,12 @@ HOME_TIMEOUT_MS = 15000
 # Encoder homing looks for the gap from both sides and retries; the firmware
 # gives up on its own after 30 s.
 ENCODER_HOME_TIMEOUT_MS = 35000
+# The firmware sometimes takes a neighbouring magnet edge for the index gap,
+# which puts zero degrees off. It shows as a difference between the two sides'
+# sightings that is not the usual one (a wrong edge is about 100 µsteps off, a
+# right one repeats within 2). Such a homing is done again, up to this often.
+HOME_GAP_TOLERANCE_USTEPS = 10
+ENCODER_HOME_TRIES = 5
 
 
 @dataclass
@@ -760,24 +766,28 @@ class Chute:
         """
         self.logger.info("Chute: homing via magnet-ring encoder (firmware-driven)")
         assert self.chute_encoder is not None
-        self.chute_encoder.start_homing()
-        start = time.monotonic()
-        status: dict = {}
-        while True:
-            if (time.monotonic() - start) * 1000 > ENCODER_HOME_TIMEOUT_MS:
-                self.logger.error(f"Chute: encoder homing timed out after {ENCODER_HOME_TIMEOUT_MS}ms")
-                self._logHomingResult(False, time.monotonic() - start)
+        for attempt in range(1, ENCODER_HOME_TRIES + 1):
+            usual = self._usualGapDiff()
+            start = time.monotonic()
+            if not self._runFirmwareHoming():
+                self._logHomingResult(False, time.monotonic() - start, self._readHomingResult())
                 return False
-            status = self.chute_encoder.get_homing_status()
-            if status["failed"]:
-                self.logger.error("Chute: encoder homing failed (firmware-reported)")
-                self._logHomingResult(False, time.monotonic() - start)
-                return False
-            if status["homed"] and not status["active"]:
+            result = self._readHomingResult()
+            gap_diff = result[0] if result else None
+            wrong = gap_diff is not None and usual is not None and abs(gap_diff - usual) > HOME_GAP_TOLERANCE_USTEPS
+            self._logHomingResult(not wrong, time.monotonic() - start, result)
+            if not wrong:
                 break
-            time.sleep(0.05)
+            self.logger.warning(
+                f"Chute: homing {attempt}/{ENCODER_HOME_TRIES} rejected: the index gap was seen "
+                f"{gap_diff:+d} µsteps apart, usually {usual:+d}; its zero is off. Homing again."
+            )
+        else:
+            # The firmware believes the last zero; it must not.
+            self.markUnhomed("no homing found the index gap where it usually is")
+            self.logger.error(f"Chute: encoder homing gave up after {ENCODER_HOME_TRIES} tries")
+            return False
         self._encoder_zero_count = self.chute_encoder.get_count()
-        self._logHomingResult(True, time.monotonic() - start)
         if not self._backoffToFirstBin():
             return False
         self.logger.info(f"Chute: encoder-homed successfully (zero_count={self._encoder_zero_count})")
@@ -785,17 +795,48 @@ class Chute:
         self.pieces_since_check = 0
         return True
 
-    def _logHomingResult(self, ok: bool, duration_s: float) -> None:
+    def _runFirmwareHoming(self) -> bool:
+        self.chute_encoder.start_homing()
+        start = time.monotonic()
+        while True:
+            if (time.monotonic() - start) * 1000 > ENCODER_HOME_TIMEOUT_MS:
+                self.logger.error(f"Chute: encoder homing timed out after {ENCODER_HOME_TIMEOUT_MS}ms")
+                return False
+            status = self.chute_encoder.get_homing_status()
+            if status["failed"]:
+                self.logger.error("Chute: encoder homing failed (firmware-reported)")
+                return False
+            if status["homed"] and not status["active"]:
+                return True
+            time.sleep(0.05)
+
+    def _usualGapDiff(self) -> int | None:
+        from .homing_log import usualGapDiff
+
+        try:
+            return usualGapDiff()
+        except Exception as exc:
+            self.logger.warning(f"Chute: could not read the earlier homings: {exc}")
+            return None
+
+    def _readHomingResult(self) -> tuple[int, int, int | None] | None:
+        """(gap_diff_usteps, attempts, shift_usteps) of the homing just done;
+        None if the firmware doesn't say."""
+        try:
+            return self.chute_encoder.get_homing_result()
+        except Exception as exc:
+            self.logger.warning(f"Chute: no homing result (older firmware?): {exc}")
+            return None
+
+    def _logHomingResult(
+        self, ok: bool, duration_s: float, result: tuple[int, int, int | None] | None
+    ) -> None:
         from .homing_log import recordHoming
 
         # The difference should be nearly the same every time; a change in it
         # points at the sensors or the magnet ring.
-        gap_diff = attempts = shift = None
-        try:
-            gap_diff, attempts, shift = self.chute_encoder.get_homing_result()
-        except Exception as exc:
-            self.logger.warning(f"Chute: no homing result (older firmware?): {exc}")
-        else:
+        gap_diff, attempts, shift = result or (None, None, None)
+        if result:
             shift_text = "unknown" if shift is None else f"{shift:+d} µsteps"
             self.logger.info(
                 f"Chute: index gap seen from both sides {gap_diff:+d} µsteps apart (attempts={attempts}); "
