@@ -41,6 +41,21 @@ def pieceGoneFrom(perception: Any, channel: int, box: Box) -> Judge:
     return judge
 
 
+def dropZoneClear(perception: Any, channel: int) -> Judge:
+    """Free once the channel's drop zone reads clear again. Used when the
+    piece that held it was never trackable (it sat at the frame's edge,
+    where the channel above hands off — see held.py's _atEdge), so there is
+    no box to watch for instead."""
+
+    def judge(since: float) -> Optional[bool]:
+        state = _newest(perception, channel, since)
+        if state is None:
+            return None
+        return not bool(state.in_drop)
+
+    return judge
+
+
 def _exitWidth(channel_def: Any) -> int:
     return len(set(channel_def.exit_sections) - set(channel_def.precise_sections))
 

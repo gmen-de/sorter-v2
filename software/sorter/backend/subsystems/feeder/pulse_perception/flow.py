@@ -19,6 +19,7 @@ from .blind_arc import BlindArc, forward
 from .dispense_gate import DispenseGate
 from .exit_step import ExitStep, exitStep
 from .held import FreeTurn, HeldAtLanding, HeldPieces
+from .run_end import RunEnd, finishRun
 
 # A deliberately simple pulsing state machine on the new perception stack.
 #
@@ -57,6 +58,14 @@ MIN_MOVE_SPEED_USTEPS_PER_S = 16
 # takes effect live without a restart, without hammering the filesystem.
 _CONFIG_TTL_S = 1.0
 
+# in_drop staying true this long with no trackable piece behind it (held.py's
+# HeldPieces.check() never sees it: the piece sits at the very edge of the
+# frame, where the channel above hands off, and _atEdge skips it) is the same
+# problem _reportHeld catches, just invisible to it. Comfortably longer than
+# LANDING_HELD_S so a legitimately tracked piece's own, faster path gets first
+# chance to catch and report it.
+UNTRACKED_DROP_STUCK_S = 15.0
+
 
 class PulsePerceptionFeeding(BaseState):
     def __init__(
@@ -82,9 +91,16 @@ class PulsePerceptionFeeding(BaseState):
         self._blind: dict[int, BlindArc] = {2: BlindArc(), 3: BlindArc()}
         # Pieces their own channel cannot move (held.py).
         self._held = HeldPieces(gc)
+        # Notices an empty hopper (run_end.py).
+        self._run_end = RunEnd()
+        self._run_over = False
         # Per-channel monotonic timestamp of the last frame that reported a piece
         # in the drop zone. Drives the C2/C3 drop-zone occupancy latch.
         self._drop_seen_at: dict[int, float] = {}
+        # Per-channel monotonic timestamp of when in_drop last turned true,
+        # cleared the moment it turns false. Drives the untracked-stuck fallback
+        # below (UNTRACKED_DROP_STUCK_S).
+        self._drop_stuck_since: dict[int, float | None] = {}
         # One piece in the opening at a time (exit_step.py): when each channel's
         # last move ends (wall clock, like a frame's time), the forward stroke a
         # shake still owes, and the back-offs and shakes made for the lead.
@@ -242,6 +258,14 @@ class PulsePerceptionFeeding(BaseState):
         c2 = self._latch_drop(2, c2, now_mono, cfg)
         c3 = self._latch_drop(3, c3, now_mono, cfg)
 
+        if self._run_over:
+            return
+        self._run_end.sawC2(c2)
+        if self._run_end.over(cfg.run_end_after_dry_min):
+            self._run_over = True
+            finishRun(self.gc, cfg.run_end_after_dry_min)
+            return
+
         # A piece its own channel cannot move rests on the channel next to it.
         # Where pieces land it hangs off the channel above: its incident holds
         # the machine while a recovery procedure frees it. At the exit, the
@@ -266,6 +290,27 @@ class PulsePerceptionFeeding(BaseState):
                     enforce_min=False,
                 ):
                     self._held.turned(turn, now_mono)
+
+        # Fallback for a piece held.check() can never see: one sitting right at
+        # the frame's edge (where the channel above hands off) keeps in_drop
+        # true without ever becoming a trackable piece there (_atEdge skips
+        # it), so it would otherwise hold C1 (or C2, for C3) forever with no
+        # incident and no recovery attempt. Independent of the per-track watch
+        # above: a channel that already got reported there returned by now, so
+        # this only ever fires when that path had nothing to catch.
+        for channel, state in ((3, c3), (2, c2)):
+            if not state.in_drop:
+                self._drop_stuck_since[channel] = None
+                continue
+            since = self._drop_stuck_since.get(channel)
+            if since is None:
+                self._drop_stuck_since[channel] = now_mono
+                continue
+            if now_mono - since < UNTRACKED_DROP_STUCK_S:
+                continue
+            if self._reportDropStuck(channel, cfg):
+                self._publishChannelStatus(channel, None, None, held=True)
+                return
 
         if cfg.enable_ch3:
             # C3's downstream is the classification channel (C4). The feeder does
@@ -345,7 +390,7 @@ class PulsePerceptionFeeding(BaseState):
                 and self._hasRoom(2, c2, cfg.ch2_max_pieces)
                 and not self._busy(stepper)
             ):
-                self._move(
+                fed = self._move(
                     "ch1",
                     1,
                     stepper,
@@ -353,6 +398,9 @@ class PulsePerceptionFeeding(BaseState):
                     cfg.ch1_pulse_pause_ms,
                     cfg,
                 )
+                # Without a picture of C2 nobody can say that nothing arrived.
+                if fed and c2.ts != EMPTY_STATE.ts:
+                    self._run_end.fed(now_mono)
 
     def _publishChannelStatus(
         self,
@@ -431,6 +479,42 @@ class PulsePerceptionFeeding(BaseState):
                     "above": self._recoveryMotor(held.channel - 1, cfg),
                 },
                 judge=pieceGoneFrom(self.gc.perception_service, held.channel, held.box),
+            )
+        return True
+
+    def _reportDropStuck(self, channel: int, cfg: PulsePerceptionConfig) -> bool:
+        """Like _reportHeld, for a piece held.check() never sees: in_drop has
+        stayed true for UNTRACKED_DROP_STUCK_S with no tracked piece behind
+        it, because it sits right at the frame's edge where the channel above
+        hands off. Same incident, same recovery procedure, minus the box
+        there is none of to highlight or judge by — freed once in_drop clears
+        instead of once a specific piece's box empties."""
+        import incidents
+        import recovery
+        from recovery.judges import dropZoneClear
+
+        mode = incidents.handling("piece_held")
+        if mode == incidents.OFF:
+            return False
+        label = f"C{channel}"
+        if not incidents.report(
+            self.gc,
+            "piece_held",
+            subject=label,
+            channel=f"c{channel}",
+            channel_label=label,
+        ):
+            return False
+        if mode == incidents.AUTOMATIC:
+            recovery.start(
+                self.gc,
+                "landing_held",
+                kind="piece_held",
+                motors={
+                    "this": self._recoveryMotor(channel, cfg),
+                    "above": self._recoveryMotor(channel - 1, cfg),
+                },
+                judge=dropZoneClear(self.gc.perception_service, channel),
             )
         return True
 
@@ -663,4 +747,6 @@ class PulsePerceptionFeeding(BaseState):
         for blind in self._blind.values():
             blind.clear()
         self._held.reset()
+        self._run_end.reset()
+        self._run_over = False
         super().cleanup()
