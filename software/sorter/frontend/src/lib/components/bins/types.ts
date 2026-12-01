@@ -5,6 +5,7 @@ export type BinInfo = {
 	size: string;
 	angle: number;
 	category_ids: string[];
+	part_patterns?: string[];
 	not_in_inventory?: boolean;
 	chute_correction_usteps?: number;
 	is_exit?: boolean;

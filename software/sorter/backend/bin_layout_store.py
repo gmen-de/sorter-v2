@@ -19,6 +19,7 @@ import local_state
 
 _STATE_KEY_BIN_LAYOUT = "bin_layout"
 _STATE_KEY_BIN_CATEGORIES = "bin_categories"
+_STATE_KEY_BIN_PART_PATTERNS = "bin_part_patterns"
 _STATE_KEY_NOT_IN_INVENTORY_BINS = "not_in_inventory_bins"
 _STATE_KEY_SERVO_CHANNEL_CALIBRATION = "servo_channel_calibration"
 _STATE_KEY_CHUTE_BIN_CORRECTIONS = "chute_bin_corrections"
@@ -61,7 +62,9 @@ def _write(key: str, value: Any | None) -> None:
         conn.commit()
 
 
-def _layout_snapshot(layers: Any, bin_categories: Any, not_in_inventory_bins: Any) -> dict[str, Any]:
+def _layout_snapshot(
+    layers: Any, bin_categories: Any, not_in_inventory_bins: Any, bin_part_patterns: Any = None
+) -> dict[str, Any]:
     return {
         "layers": [
             {
@@ -77,6 +80,7 @@ def _layout_snapshot(layers: Any, bin_categories: Any, not_in_inventory_bins: An
         ],
         "bin_categories": bin_categories,
         "not_in_inventory_bins": not_in_inventory_bins,
+        "bin_part_patterns": bin_part_patterns,
     }
 
 
@@ -163,6 +167,15 @@ def set_bin_categories(categories: list[list[list[list[str]]]]) -> None:
     _write(_STATE_KEY_BIN_CATEGORIES, categories)
 
 
+def get_bin_part_patterns() -> list[list[list[list[str]]]] | None:
+    value = _read(_STATE_KEY_BIN_PART_PATTERNS)
+    return value if isinstance(value, list) else None
+
+
+def set_bin_part_patterns(patterns: list[list[list[list[str]]]]) -> None:
+    _write(_STATE_KEY_BIN_PART_PATTERNS, patterns)
+
+
 def get_not_in_inventory_bins() -> list[list[list[bool]]] | None:
     value = _read(_STATE_KEY_NOT_IN_INVENTORY_BINS)
     return value if isinstance(value, list) else None
@@ -178,7 +191,10 @@ def current_layout_snapshot() -> dict[str, Any]:
     record does not read as changed."""
     bin_layout = get_bin_layout() or {}
     return _layout_snapshot(
-        bin_layout.get("layers", []), get_bin_categories(), get_not_in_inventory_bins()
+        bin_layout.get("layers", []),
+        get_bin_categories(),
+        get_not_in_inventory_bins(),
+        get_bin_part_patterns(),
     )
 
 

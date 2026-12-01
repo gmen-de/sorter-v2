@@ -28,11 +28,13 @@ from bin_contents import (
 )
 from bin_layout_store import (
     get_bin_categories,
+    get_bin_part_patterns,
     chute_correction_key,
     get_chute_bin_corrections,
     get_exit_bin,
     get_not_in_inventory_bins,
     set_bin_categories,
+    set_bin_part_patterns,
     set_chute_bin_correction,
     set_exit_bin,
     set_not_in_inventory_bins,
@@ -49,6 +51,9 @@ from irl.bin_layout import (
     extractNotInInventory,
     applyNotInInventory,
     notInInventoryMatchesLayout,
+    extractPartPatterns,
+    applyPartPatterns,
+    layoutMatchesPartPatterns,
 )
 from server import shared_state
 from server.routers.chute import _chute_move, _chute_settings_from_config
@@ -125,6 +130,15 @@ class AssignBinCategoriesPayload(BaseModel):
     category_ids: List[str] = []
 
 
+class AssignBinPartPatternsPayload(BaseModel):
+    layer_index: int
+    section_index: int
+    bin_index: int
+    # Rebrickable part ids, each a bare id ("3003") or a "*"-suffixed prefix
+    # ("3003*"); see partPatternMatches().
+    part_patterns: List[str] = []
+
+
 class NotInInventoryModePayload(BinScopePayload):
     # scope "bin" | "layer" | "all"; enabled toggles not-in-inventory mode.
     enabled: bool = True
@@ -193,6 +207,31 @@ def _apply_and_persist_bin_categories(categories: list[list[list[list[str]]]]) -
         return
 
     set_bin_categories(categories)
+
+
+def _current_bin_part_patterns() -> list[list[list[list[str]]]]:
+    runtime_layout = _runtime_distribution_layout()
+    if runtime_layout is not None:
+        return extractPartPatterns(runtime_layout)
+
+    saved = get_bin_part_patterns()
+    if saved is not None:
+        layout_config = getBinLayout()
+        reference_layout = mkLayoutFromConfig(layout_config)
+        if layoutMatchesPartPatterns(reference_layout, saved):
+            return saved
+
+    return _empty_categories_from_config()
+
+
+def _apply_and_persist_bin_part_patterns(patterns: list[list[list[list[str]]]]) -> None:
+    runtime_layout = _runtime_distribution_layout()
+    if runtime_layout is not None and layoutMatchesPartPatterns(runtime_layout, patterns):
+        applyPartPatterns(runtime_layout, patterns)
+        set_bin_part_patterns(extractPartPatterns(runtime_layout))
+        return
+
+    set_bin_part_patterns(patterns)
 
 
 def _empty_not_in_inventory_from_config() -> list[list[list[bool]]]:
@@ -491,6 +530,58 @@ def assign_bin_categories(
     }
 
 
+def assign_bin_part_patterns(
+    *,
+    layer_index: int,
+    section_index: int,
+    bin_index: int,
+    part_patterns: list[str],
+) -> dict[str, Any]:
+    patterns = _current_bin_part_patterns()
+
+    if layer_index < 0 or layer_index >= len(patterns):
+        raise HTTPException(status_code=400, detail="Invalid layer index.")
+    if section_index < 0 or section_index >= len(patterns[layer_index]):
+        raise HTTPException(status_code=400, detail="Invalid section index.")
+    if bin_index < 0 or bin_index >= len(patterns[layer_index][section_index]):
+        raise HTTPException(status_code=400, detail="Invalid bin index.")
+
+    cleaned: list[str] = []
+    for pattern in part_patterns:
+        if not isinstance(pattern, str):
+            raise HTTPException(status_code=400, detail="part_patterns must be strings.")
+        pattern = pattern.strip()
+        if not pattern or pattern in cleaned:
+            continue
+        if pattern == "*" or pattern.rstrip("*") == "":
+            raise HTTPException(status_code=400, detail="A part pattern needs an id before the *.")
+        cleaned.append(pattern)
+
+    # A pattern lives in exactly one bin, same as a category: assigning it here
+    # moves it out of whatever bin it was pinned to before.
+    target = (layer_index, section_index, bin_index)
+    for li, layer in enumerate(patterns):
+        for si, section in enumerate(layer):
+            for bi, existing in enumerate(section):
+                if (li, si, bi) == target or not existing:
+                    continue
+                section[bi] = [p for p in existing if p not in cleaned]
+
+    patterns[layer_index][section_index][bin_index] = cleaned
+    _apply_and_persist_bin_part_patterns(patterns)
+    return {
+        "ok": True,
+        "layer_index": layer_index,
+        "section_index": section_index,
+        "bin_index": bin_index,
+        "part_patterns": cleaned,
+        "message": (
+            f"Pinned {len(cleaned)} part pattern{'' if len(cleaned) == 1 else 's'} "
+            f"to bin {bin_index + 1} on layer {layer_index + 1}."
+        ),
+    }
+
+
 def clear_bin_contents(
     *,
     scope: str,
@@ -705,6 +796,18 @@ def get_bins_layout() -> Dict[str, Any]:
                 bin_out["not_in_inventory"] = bool(nii_flags[li][si][bi])
             except (IndexError, TypeError):
                 bin_out["not_in_inventory"] = False
+
+    # Overlay manually pinned part patterns.
+    part_patterns = _current_bin_part_patterns()
+    for layer_out in layers_out:
+        li = layer_out["layer_index"]
+        for bin_out in layer_out["bins"]:
+            si = bin_out["section_index"]
+            bi = bin_out["bin_index"]
+            try:
+                bin_out["part_patterns"] = list(part_patterns[li][si][bi])
+            except (IndexError, TypeError):
+                bin_out["part_patterns"] = []
 
     # Overlay the operator-configured EXIT bin, if any (see
     # subsystems/distribution/exit_bin.py for what it's for).
@@ -952,6 +1055,16 @@ def assign_bins_categories(payload: AssignBinCategoriesPayload) -> Dict[str, Any
         section_index=payload.section_index,
         bin_index=payload.bin_index,
         category_ids=payload.category_ids,
+    )
+
+
+@router.post("/api/bins/parts/assign")
+def assign_bins_part_patterns(payload: AssignBinPartPatternsPayload) -> Dict[str, Any]:
+    return assign_bin_part_patterns(
+        layer_index=payload.layer_index,
+        section_index=payload.section_index,
+        bin_index=payload.bin_index,
+        part_patterns=payload.part_patterns,
     )
 
 

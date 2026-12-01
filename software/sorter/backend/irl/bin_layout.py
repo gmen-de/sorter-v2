@@ -97,6 +97,12 @@ class Bin:
     # that only receives pieces absent from the active .bsx inventory. Such bins
     # are excluded from normal routing and vice-versa. See positioning.py.
     not_in_inventory: bool = False
+    # Rebrickable part ids pinned to this bin by hand, checked before the
+    # sorting profile's own category routing. A bare id ("3003") matches only
+    # that exact part; a ``*``-suffixed one ("3003*") matches every variant
+    # (prints, assemblies, mold-year suffixes, ...) but not the bare id
+    # itself. See partPatternMatches() and positioning.py.
+    part_patterns: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -442,5 +448,53 @@ def layoutMatchesCategories(
                 if not isinstance(bin_category_ids, list):
                     return False
                 if any(not isinstance(category_id, str) for category_id in bin_category_ids):
+                    return False
+    return True
+
+
+def partPatternMatches(part_id: str, pattern: str) -> bool:
+    """Whether a bin's own ``pattern`` ("3003", "3003*") names ``part_id``."""
+    if pattern.endswith("*"):
+        prefix = pattern[:-1]
+        return bool(prefix) and part_id != prefix and part_id.startswith(prefix)
+    return part_id == pattern
+
+
+def extractPartPatterns(layout: DistributionLayout) -> list[list[list[list[str]]]]:
+    return [
+        [[list(b.part_patterns) for b in section.bins] for section in layer.sections]
+        for layer in layout.layers
+    ]
+
+
+def applyPartPatterns(
+    layout: DistributionLayout, patterns: list[list[list[list[str]]]]
+) -> None:
+    for layer_idx, layer in enumerate(layout.layers):
+        for section_idx, section in enumerate(layer.sections):
+            for bin_idx, b in enumerate(section.bins):
+                bin_patterns = patterns[layer_idx][section_idx][bin_idx]
+                if not isinstance(bin_patterns, list):
+                    raise ValueError("bin part patterns must be list[str]")
+                if any(not isinstance(pattern, str) for pattern in bin_patterns):
+                    raise ValueError("bin part patterns must be list[str]")
+                b.part_patterns = list(bin_patterns)
+
+
+def layoutMatchesPartPatterns(
+    layout: DistributionLayout, patterns: list[list[list[list[str]]]]
+) -> bool:
+    if len(patterns) != len(layout.layers):
+        return False
+    for layer_idx, layer in enumerate(layout.layers):
+        if len(patterns[layer_idx]) != len(layer.sections):
+            return False
+        for section_idx, section in enumerate(layer.sections):
+            if len(patterns[layer_idx][section_idx]) != len(section.bins):
+                return False
+            for bin_patterns in patterns[layer_idx][section_idx]:
+                if not isinstance(bin_patterns, list):
+                    return False
+                if any(not isinstance(pattern, str) for pattern in bin_patterns):
                     return False
     return True

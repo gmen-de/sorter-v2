@@ -10,6 +10,7 @@
 	import { sortingProfileStore } from '$lib/stores/sortingProfile.svelte';
 	import Plus from '@lucide/svelte/icons/plus';
 	import FolderOutput from '@lucide/svelte/icons/folder-output';
+	import Hash from '@lucide/svelte/icons/hash';
 	import Tag from '@lucide/svelte/icons/tag';
 	import X from '@lucide/svelte/icons/x';
 	import { categoryLabel, formatCategoryName, itemDisplayName, itemSecondaryText, pieceTooltip, previewUrl } from './pieces';
@@ -47,6 +48,15 @@
 	let assignSearch = $state('');
 	let savingAssign = $state(false);
 	let assignDropdownOpen = $state(false);
+
+	// Manually pinned part patterns ("3003", "3003*"): same shape as the
+	// category assignment above, but typed in rather than picked from a list.
+	let partSelected = $state<string[]>([]);
+	let partInput = $state('');
+	let savingParts = $state(false);
+	let partDropdownOpen = $state(false);
+	let partError = $state<string | null>(null);
+
 	let seededKey: string | null = null;
 
 	$effect(() => {
@@ -60,6 +70,10 @@
 		assignSelected = [...detailsBin.bin.category_ids];
 		assignSearch = '';
 		assignDropdownOpen = false;
+		partSelected = [...(detailsBin.bin.part_patterns ?? [])];
+		partInput = '';
+		partError = null;
+		partDropdownOpen = false;
 	});
 
 	const setMeta = $derived.by((): SetMeta | null => {
@@ -157,6 +171,85 @@
 			onError(e instanceof Error ? e.message : 'Failed to assign categories');
 		} finally {
 			savingAssign = false;
+		}
+	}
+
+	// Where each part pattern is currently pinned across the persisted layout
+	// (same idea as categoryLocations, for the "was pinned to bin N" hint).
+	function partPatternLocations(): Record<string, { layerIndex: number; globalIndex: number }> {
+		const map: Record<string, { layerIndex: number; globalIndex: number }> = {};
+		for (const layer of layers) {
+			for (const bin of layer.bins) {
+				for (const pattern of bin.part_patterns ?? []) {
+					if (!(pattern in map)) {
+						map[pattern] = { layerIndex: layer.layer_index, globalIndex: bin.global_index };
+					}
+				}
+			}
+		}
+		return map;
+	}
+
+	function pinnedElsewhereLabel(pattern: string): string | null {
+		const loc = partPatternLocations()[pattern];
+		if (!loc) return null;
+		if (detailsBin && loc.globalIndex === detailsBin.bin.global_index) return null;
+		return `Bin ${loc.globalIndex + 1}`;
+	}
+
+	function addPartPattern() {
+		const pattern = partInput.trim();
+		if (!pattern) return;
+		if (pattern === '*' || pattern.replace(/\*+$/, '') === '') {
+			partError = 'Needs a part id before the *.';
+			return;
+		}
+		if (partSelected.includes(pattern)) {
+			partError = `${pattern} is already in the list.`;
+			return;
+		}
+		partSelected = [...partSelected, pattern];
+		partInput = '';
+		partError = null;
+	}
+
+	function removePartPattern(pattern: string) {
+		partSelected = partSelected.filter((p) => p !== pattern);
+	}
+
+	function partsDirty(): boolean {
+		if (!detailsBin) return false;
+		const current = [...(detailsBin.bin.part_patterns ?? [])].sort();
+		const next = [...partSelected].sort();
+		return current.length !== next.length || current.some((p, i) => p !== next[i]);
+	}
+
+	async function saveParts() {
+		if (!detailsBin || savingParts) return;
+		savingParts = true;
+		try {
+			const res = await fetch(`${baseUrl}/api/bins/parts/assign`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					layer_index: detailsBin.layerIndex,
+					section_index: detailsBin.bin.section_index,
+					bin_index: detailsBin.bin.bin_index,
+					part_patterns: partSelected
+				})
+			});
+			if (!res.ok) {
+				const detail = await res.json().catch(() => null);
+				throw new Error(detail?.detail ?? `HTTP ${res.status}`);
+			}
+			const data = await res.json();
+			partSelected = Array.isArray(data.part_patterns) ? data.part_patterns : partSelected;
+			partDropdownOpen = false;
+			onSaved(data?.message ?? 'Pinned parts updated.');
+		} catch (e: unknown) {
+			onError(e instanceof Error ? e.message : 'Failed to pin parts');
+		} finally {
+			savingParts = false;
 		}
 	}
 
@@ -270,6 +363,77 @@
 					<p class="mt-3 text-sm text-ink-muted">
 						No categories assigned. Matching pieces fall through to the discard bin.
 					</p>
+				{/if}
+			</section>
+
+			<!-- Manual part assignment. Pin specific Rebrickable part ids to this
+			     bin, checked before the sorting profile's own category routing.
+			     A bare id ("3003") matches only that exact part; a "*"-suffixed
+			     one ("3003*") matches every variant but not the bare id itself. -->
+			<section class="rounded-control bg-well p-4">
+				<div class="flex items-center justify-between gap-3">
+					<h3 class="flex items-center gap-2 text-base font-semibold text-ink">
+						<Hash size={16} />
+						Pinned parts
+					</h3>
+					<Button
+						size="sm"
+						variant="primary"
+						loading={savingParts}
+						disabled={!partsDirty()}
+						onclick={() => void saveParts()}
+					>
+						Save
+					</Button>
+				</div>
+				<p class="mt-1 mb-3 text-sm text-ink-muted">
+					Pin specific Rebrickable part ids to this bin, ahead of its categories above. A bare id
+					("3003") matches only that part; add it with a trailing "*" ("3003*") to also catch every
+					printed, patterned or assembled variant.
+				</p>
+
+				<div class="flex flex-wrap items-center gap-2">
+					{#each partSelected as pattern (pattern)}
+						{@const elsewhere = pinnedElsewhereLabel(pattern)}
+						<Badge tone="primary">
+							{pattern}
+							{#if elsewhere}<span class="text-ink-muted">(was {elsewhere})</span>{/if}
+							<button
+								type="button"
+								class="-mr-1 ml-0.5 rounded-badge p-0.5 hover:bg-hover"
+								onclick={() => removePartPattern(pattern)}
+								aria-label={`Remove ${pattern}`}
+							>
+								<X size={12} />
+							</button>
+						</Badge>
+					{/each}
+
+					<Popover label="Add a part" bind:open={partDropdownOpen} width="18rem" padded={false}>
+						{#snippet trigger(props)}
+							<Button {...props} size="sm" icon={Plus}>Add a part</Button>
+						{/snippet}
+						<div class="flex flex-col gap-2 p-3">
+							<Input
+								aria-label="Rebrickable part id"
+								placeholder="3003 or 3003*"
+								bind:value={partInput}
+								oninput={() => (partError = null)}
+								onkeydown={(e) => {
+									if (e.key === 'Enter') {
+										e.preventDefault();
+										addPartPattern();
+									}
+								}}
+							/>
+							{#if partError}<p class="text-sm text-danger-ink">{partError}</p>{/if}
+							<Button size="sm" onclick={addPartPattern}>Add</Button>
+						</div>
+					</Popover>
+				</div>
+
+				{#if partSelected.length === 0}
+					<p class="mt-3 text-sm text-ink-muted">No parts pinned. This bin takes only its categories.</p>
 				{/if}
 			</section>
 

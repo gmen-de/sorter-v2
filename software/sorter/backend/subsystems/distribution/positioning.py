@@ -13,7 +13,7 @@ from .exit_bin import (
     raiseExitBinIncident,
     resolveExitBin,
 )
-from irl.bin_layout import DistributionLayout, Bin, extractCategories
+from irl.bin_layout import DistributionLayout, Bin, extractCategories, partPatternMatches
 from irl.config import IRLInterface
 from global_config import GlobalConfig
 from sorting_profile import SortingProfile, MISC_CATEGORY
@@ -220,6 +220,8 @@ class Positioning(BaseState):
                 )
 
             address = self._trainingBinAddress()
+            if address is None and piece.part_id is not None:
+                address = self._manualPartBinAddress(piece.part_id)
             if address is None:
                 address, _ = self._findOrAssignBinForCategory(
                     category_id, not_in_inventory=route_not_in_inventory
@@ -1014,6 +1016,27 @@ class Positioning(BaseState):
                 )
             return None
         return address
+
+    def _manualPartBinAddress(self, part_id: str) -> Optional[BinAddress]:
+        """A bin an operator pinned this part to by hand (see bins.py's
+        "Add a part"), checked before the sorting profile's own category
+        routing. None without a usable, reachable match."""
+        for layer_idx, layer in enumerate(self.layout.layers):
+            if not getattr(layer, "enabled", True) or not self._isLayerUsable(layer_idx):
+                continue
+            for section_idx, section in enumerate(getattr(layer, "sections", None) or ()):
+                if not getattr(section, "enabled", True):
+                    continue
+                for bin_idx, b in enumerate(getattr(section, "bins", None) or ()):
+                    part_patterns = getattr(b, "part_patterns", None)
+                    if not part_patterns:
+                        continue
+                    if not any(partPatternMatches(part_id, pattern) for pattern in part_patterns):
+                        continue
+                    address = BinAddress(layer_idx, section_idx, bin_idx)
+                    if self.chute.isBinReachable(address):
+                        return address
+        return None
 
     def _findOrAssignBinForCategory(
         self, category_id: str, not_in_inventory: bool = False
