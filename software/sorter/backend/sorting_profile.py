@@ -35,7 +35,7 @@ ANY_COLOR = "any_color"
 # Each step drops one suffix; base_part_ids lists the results, nearest first.
 _BASE_PART_STEPS = (
     re.compile(r"assy\d*$"),
-    re.compile(r"(pb|pr|pat|ps)\d+[a-z]?[LR]?$"),
+    re.compile(r"(pb|pr|pat|ps|p)\d+[a-z]?[LR]?$"),
     re.compile(r"c\d\d$"),
     re.compile(r"(?<=\d)[a-z]$"),
 )
