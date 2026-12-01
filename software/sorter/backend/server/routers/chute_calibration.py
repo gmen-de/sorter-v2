@@ -20,6 +20,7 @@ from server.routers.steppers import (
     _ensure_manual_motion_allowed,
     _ensure_no_blocking_fault,
 )
+from subsystems.distribution import homing_log, move_log
 from subsystems.distribution.chute import CHUTE_ENCODER_USTEPS_PER_REV
 
 router = APIRouter()
@@ -182,6 +183,30 @@ def zero_counter() -> Dict[str, Any]:
 
     _run("zero the counter", go)
     return {"ok": True, "usteps": 0}
+
+
+@router.get("/api/chute-calibration/homings")
+def list_homings(limit: int = 20) -> Dict[str, Any]:
+    """Every homing so far, evaluated, and the latest ones."""
+    return homing_log.summary(max(1, min(limit, 200)))
+
+
+@router.delete("/api/chute-calibration/homings")
+def clear_homings() -> Dict[str, Any]:
+    homing_log.clear()
+    return {"ok": True}
+
+
+@router.get("/api/chute-calibration/moves")
+def list_moves(limit: int = 15) -> Dict[str, Any]:
+    """The bin moves so far: how many went wrong, and the latest ones."""
+    return move_log.summary(max(1, min(limit, 200)))
+
+
+@router.delete("/api/chute-calibration/moves")
+def clear_moves() -> Dict[str, Any]:
+    move_log.clear()
+    return {"ok": True}
 
 
 @router.get("/api/chute-calibration/bins")

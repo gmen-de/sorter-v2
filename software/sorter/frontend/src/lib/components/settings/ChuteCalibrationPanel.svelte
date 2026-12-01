@@ -37,6 +37,59 @@
 		taught: boolean;
 	};
 
+	type Homing = {
+		id: number;
+		homed_at: number;
+		ok: boolean;
+		shift_usteps: number | null;
+		gap_diff_usteps: number | null;
+		attempts: number | null;
+		duration_s: number | null;
+		pieces: number | null;
+	};
+	type Homings = {
+		homings: number;
+		failed: number;
+		retried: number;
+		measured: number;
+		mean_shift_usteps: number | null;
+		spread_usteps: number | null;
+		largest_shift_usteps: number | null;
+		beyond_limit: number;
+		limit_usteps: number;
+		gap_diff_min_usteps: number | null;
+		gap_diff_max_usteps: number | null;
+		recent: Homing[];
+	};
+
+	type Move = {
+		id: number;
+		moved_at: number;
+		layer: number;
+		section: number;
+		bin: number;
+		from_usteps: number | null;
+		target_usteps: number | null;
+		arrived_usteps: number | null;
+		error_usteps: number | null;
+		was_moving: boolean;
+		refused: boolean;
+		dwell_s: number | null;
+	};
+	type Moves = {
+		moves: number;
+		refused: number;
+		was_moving: number;
+		off_target: number;
+		largest_error_usteps: number | null;
+		shortest_dwell_s: number | null;
+		recent: Move[];
+		problems: Move[];
+	};
+
+	let homings = $state<Homings | null>(null);
+	let moves = $state<Moves | null>(null);
+	let onlyProblems = $state(false);
 	let live = $state<Live | null>(null);
 	let layers = $state<{ layer_index: number; bin_count: number }[]>([]);
 	let layerIndex = $state(0);
@@ -125,6 +178,42 @@
 		} finally {
 			liveInFlight = false;
 		}
+	}
+
+	async function loadHomings() {
+		try {
+			const res = await fetch(`${backendBase()}/api/chute-calibration/homings`);
+			if (res.ok) homings = await res.json();
+		} catch {
+			// keep the last good list
+		}
+	}
+
+	async function loadMoves() {
+		try {
+			const res = await fetch(`${backendBase()}/api/chute-calibration/moves`);
+			if (res.ok) moves = await res.json();
+		} catch {
+			// keep the last good list
+		}
+	}
+
+	const clearMoves = () =>
+		act(async () => {
+			await call('/api/chute-calibration/moves', undefined, 'DELETE');
+			await loadMoves();
+			return 'The move history is empty.';
+		});
+
+	const clearHomings = () =>
+		act(async () => {
+			await call('/api/chute-calibration/homings', undefined, 'DELETE');
+			await loadHomings();
+			return 'The homing history is empty.';
+		});
+
+	function signed(v: number | null): string {
+		return v === null ? '--' : `${v > 0 ? '+' : ''}${v}`;
 	}
 
 	async function loadLayout() {
@@ -236,6 +325,7 @@
 			homingBusy = false;
 			void loadLive();
 			void loadBins();
+			void loadHomings();
 		}
 	}
 
@@ -270,6 +360,8 @@
 		void loadLayout();
 		void loadLive();
 		void loadHomeCorrection();
+		void loadHomings();
+		void loadMoves();
 	});
 
 	$effect(() => {
@@ -280,6 +372,15 @@
 
 	$effect(() => {
 		const h = setInterval(() => void loadLive(), POLL_MS);
+		return () => clearInterval(h);
+	});
+
+	// The sorter homes on its own too (the position check).
+	$effect(() => {
+		const h = setInterval(() => {
+			void loadHomings();
+			void loadMoves();
+		}, 5000);
 		return () => clearInterval(h);
 	});
 
@@ -334,6 +435,125 @@
 			</div>
 		{/if}
 	{/if}
+</Panel>
+
+<Panel
+	title="Homing history"
+	description="How far each homing's zero lay from the one before, in microsteps. It holds homing's own scatter and any steps lost in between."
+>
+	{#snippet actions()}
+		<Button size="sm" disabled={!homings?.homings} onclick={() => void clearHomings()}>Clear</Button>
+	{/snippet}
+	<div class="flex flex-col gap-3 px-(--pad-panel) pb-(--pad-panel)">
+		{#if !homings?.homings}
+			<p class="text-sm text-ink-muted">No homing recorded yet.</p>
+		{:else}
+			<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+				<Stat label="Homings (failed)" value={`${homings.homings} (${homings.failed})`} />
+				<Stat label="Largest shift" value={signed(homings.largest_shift_usteps)} />
+				<Stat
+					label={`Over ${homings.limit_usteps} µsteps`}
+					value={`${homings.beyond_limit} of ${homings.measured}`}
+					tone={homings.beyond_limit ? 'warning' : undefined}
+				/>
+				<Stat label="Mean / spread" value={`${signed(homings.mean_shift_usteps)} / ${homings.spread_usteps ?? '--'}`} />
+			</div>
+			<p class="text-sm text-ink-muted">
+				Gap seen from both sides: {signed(homings.gap_diff_min_usteps)} to {signed(homings.gap_diff_max_usteps)}
+				µsteps apart. Homings that needed a second try: {homings.retried}.
+			</p>
+			<div class="overflow-x-auto">
+				<table class="w-full text-sm">
+					<thead>
+						<tr class="text-left text-ink-muted">
+							<th class="py-1 pr-3 font-normal">Time</th>
+							<th class="py-1 pr-3 font-normal">Result</th>
+							<th class="py-1 pr-3 font-normal">Pieces before</th>
+							<th class="py-1 pr-3 font-normal">Shift</th>
+							<th class="py-1 pr-3 font-normal">Gap difference</th>
+							<th class="py-1 pr-3 font-normal">Tries</th>
+							<th class="py-1 font-normal">Seconds</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each homings.recent as h (h.id)}
+							<tr class="border-t border-line">
+								<td class="num py-1 pr-3">{new Date(h.homed_at * 1000).toLocaleTimeString()}</td>
+								<td class="py-1 pr-3">{h.ok ? 'Homed' : 'Failed'}</td>
+								<td class="num py-1 pr-3">{h.pieces ?? '--'}</td>
+								<td class="num py-1 pr-3">{signed(h.shift_usteps)} {h.shift_usteps === null ? '' : `(${deg(h.shift_usteps)})`}</td>
+								<td class="num py-1 pr-3">{h.ok ? signed(h.gap_diff_usteps) : '--'}</td>
+								<td class="num py-1 pr-3">{h.attempts ?? '--'}</td>
+								<td class="num py-1">{h.duration_s ?? '--'}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
+	</div>
+</Panel>
+
+<Panel
+	title="Move history"
+	description="Every bin move: where the chute was sent and where its step counter stood after it. Lost steps don't show here, but as the shift of the next homing."
+>
+	{#snippet actions()}
+		<Button size="sm" onclick={() => (onlyProblems = !onlyProblems)}>
+			{onlyProblems ? 'Show latest' : 'Show problems'}
+		</Button>
+		<Button size="sm" disabled={!moves?.moves} onclick={() => void clearMoves()}>Clear</Button>
+	{/snippet}
+	<div class="flex flex-col gap-3 px-(--pad-panel) pb-(--pad-panel)">
+		{#if !moves?.moves}
+			<p class="text-sm text-ink-muted">No bin move recorded yet.</p>
+		{:else}
+			<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+				<Stat label="Moves" value={moves.moves} />
+				<Stat label="Off target" value={moves.off_target} tone={moves.off_target ? 'warning' : undefined} />
+				<Stat label="Refused" value={moves.refused} tone={moves.refused ? 'warning' : undefined} />
+				<Stat
+					label="Sent while moving"
+					value={moves.was_moving}
+					tone={moves.was_moving ? 'warning' : undefined}
+				/>
+			</div>
+			<p class="text-sm text-ink-muted">
+				Largest error: {moves.largest_error_usteps ?? '--'} µsteps. Shortest stay at a bin: {moves.shortest_dwell_s ??
+					'--'} s.
+			</p>
+			<div class="overflow-x-auto">
+				<table class="w-full text-sm">
+					<thead>
+						<tr class="text-left text-ink-muted">
+							<th class="py-1 pr-3 font-normal">Time</th>
+							<th class="py-1 pr-3 font-normal">Layer / section / bin</th>
+							<th class="py-1 pr-3 font-normal">From</th>
+							<th class="py-1 pr-3 font-normal">Target</th>
+							<th class="py-1 pr-3 font-normal">Arrived</th>
+							<th class="py-1 pr-3 font-normal">Error</th>
+							<th class="py-1 pr-3 font-normal">Stay before (s)</th>
+							<th class="py-1 font-normal">Note</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each onlyProblems ? moves.problems : moves.recent as m (m.id)}
+							<tr class="border-t border-line">
+								<td class="num py-1 pr-3">{new Date(m.moved_at * 1000).toLocaleTimeString()}</td>
+								<td class="num py-1 pr-3">{m.layer + 1} / {m.section + 1} / {m.bin + 1}</td>
+								<td class="num py-1 pr-3">{m.from_usteps ?? '--'}</td>
+								<td class="num py-1 pr-3">{m.target_usteps ?? '--'}</td>
+								<td class="num py-1 pr-3">{m.arrived_usteps ?? '--'}</td>
+								<td class="num py-1 pr-3">{signed(m.error_usteps)}</td>
+								<td class="num py-1 pr-3">{m.dwell_s ?? '--'}</td>
+								<td class="py-1">{m.refused ? 'Refused' : m.was_moving ? 'Sent while moving' : ''}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
+	</div>
 </Panel>
 
 <Panel

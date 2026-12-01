@@ -63,7 +63,7 @@ collision risk):
 | 2 | 0x52 | IS_INDEX_SYNCED | - | `bool` | has the magnet-ring index gap been seen since boot/last clear |
 | 3 | 0x53 | GET_COUNT_AT_INDEX | - | `int32` | count value captured at the most recent index-gap event |
 | 4 | 0x54 | CLEAR_INDEX_SYNCED | - | - | clears the index-synced flag |
-| 15 | 0x5F | GET_HOMING_RESULT | - | `int32`, `uint8` | last homing: gap position from the second side minus the first (usteps), and attempts |
+| 15 | 0x5F | GET_HOMING_RESULT | - | `int32`, `uint8`, `int32`, `bool` | last homing: gap position from the second side minus the first (usteps), attempts, how far the new zero lay from the previous one (usteps), and whether that is known |
 
 **Homing** (`START_HOMING`) finds the index gap from both sides and zeroes at
 the middle of the two stepper positions plus the home correction. It sets its

@@ -217,6 +217,12 @@ static int32_t chute_home_first_position = 0;
 static int32_t chute_home_zero_position = 0;
 static int32_t chute_home_gap_diff = 0; // second sighting minus first, for the host's log
 static uint8_t chute_home_attempts = 0;
+// How far the new zero lay from the one before, for the host's log. Only valid
+// once a homing has set a reference that nothing has moved since (SET_POSITION,
+// a changed home correction).
+static bool chute_home_has_reference = false;
+static int32_t chute_home_shift = 0;
+static bool chute_home_shift_valid = false;
 static uint32_t chute_home_saved_accel = 0, chute_home_saved_min_speed = 0, chute_home_saved_max_speed = 0;
 static bool chute_auto_homed = false;
 static bool chute_auto_homing_failed = false;
@@ -231,6 +237,7 @@ static void start_chute_auto_home() {
     chute_auto_homing_failed = false;
     chute_home_attempts = 0;
     chute_home_gap_diff = 0;
+    chute_home_shift_valid = false;
     chute_home_saved_accel = stepper.getAcceleration();
     chute_home_saved_min_speed = stepper.getMinSpeed();
     chute_home_saved_max_speed = stepper.getMaxSpeed();
@@ -338,7 +345,16 @@ static void update_chute_auto_home() {
             break;
         case CHUTE_HOME_CENTERING:
             if (stepper.isStopped()) {
+                if (chute_home_has_reference) {
+                    // The new zero's position in the old count, whole turns removed.
+                    int32_t shift = chute_home_zero_position % 7680; // CHUTE_STEP_USTEPS_PER_REV
+                    if (shift > 3840) shift -= 7680;
+                    if (shift < -3840) shift += 7680;
+                    chute_home_shift = shift;
+                    chute_home_shift_valid = true;
+                }
                 stepper.setPosition(0);
+                chute_home_has_reference = true;
                 finish_chute_auto_home(true);
             }
             break;
@@ -475,15 +491,19 @@ static int32_t chute_shortest_usteps_delta(int32_t raw_delta) {
     return m;
 }
 
-static void start_chute_move_to_step_position(int32_t target_position) {
+// False if the chute is still moving: the stepper takes a new move only from a
+// standstill, and the host has to know this one did not start.
+static bool start_chute_move_to_step_position(int32_t target_position) {
+    if (!steppers[CHUTE_STEPPER_CHANNEL].isStopped()) return false;
     ensure_stepper_hw_enabled(CHUTE_STEPPER_CHANNEL);
     int32_t delta = chute_shortest_usteps_delta(target_position - steppers[CHUTE_STEPPER_CHANNEL].getPosition());
     if (delta == 0) {
         chute_step_move_active = false;
-        return;
+        return true;
     }
-    steppers[CHUTE_STEPPER_CHANNEL].moveSteps(delta);
+    if (!steppers[CHUTE_STEPPER_CHANNEL].moveSteps(delta)) return false;
     chute_step_move_active = true;
+    return true;
 }
 
 static void update_chute_step_move() {
@@ -789,6 +809,7 @@ void CMDH_stepper_set_position(const BusMessage* msg, BusMessage* resp) {
     int32_t position;
     memcpy(&position, msg->payload, sizeof(position));
     steppers[msg->channel].setPosition(position);
+    if (msg->channel == CHUTE_STEPPER_CHANNEL) chute_home_has_reference = false;
     resp->payload_length = 0;
 }
 
@@ -1119,11 +1140,20 @@ void CMDH_chute_move_to_count(const BusMessage* msg, BusMessage* resp) {
     resp->payload_length = 1;
 }
 
+static void refuseChuteBusy(BusMessage* resp, const char* name) {
+    resp->command |= 0x80;
+    resp->payload_length =
+        snprintf(reinterpret_cast<char*>(resp->payload), 246, "%s: chute still moving", name);
+}
+
 void CMDH_chute_move_to_step_position(const BusMessage* msg, BusMessage* resp) {
     if (refuseMoveIfNotHomed(resp, "MOVE_TO_STEP_POS")) return;
     int32_t target_position;
     memcpy(&target_position, msg->payload, sizeof(target_position));
-    start_chute_move_to_step_position(target_position);
+    if (!start_chute_move_to_step_position(target_position)) {
+        refuseChuteBusy(resp, "MOVE_TO_STEP_POS");
+        return;
+    }
     resp->payload[0] = 1;
     resp->payload_length = 1;
 }
@@ -1131,6 +1161,7 @@ void CMDH_chute_move_to_step_position(const BusMessage* msg, BusMessage* resp) {
 void CMDH_chute_set_home_correction(const BusMessage* msg, BusMessage* resp) {
     int32_t correction_usteps;
     memcpy(&correction_usteps, msg->payload, sizeof(correction_usteps));
+    if (correction_usteps != chute_home_offset_usteps) chute_home_has_reference = false;
     chute_home_offset_usteps = correction_usteps;
     resp->payload_length = 0;
 }
@@ -1173,6 +1204,11 @@ void CMDH_chute_target_bin(const BusMessage* msg, BusMessage* resp) {
     // between two TARGET_BIN calls would otherwise silently change the
     // speed a production move runs at. Min speed is fixed (matches
     // chute.py's MIN_SPEED_MICROSTEPS_PER_SEC) - only the max varies.
+    // Before touching the speed limits: they belong to the move under way.
+    if (!steppers[CHUTE_STEPPER_CHANNEL].isStopped()) {
+        refuseChuteBusy(resp, "TARGET_BIN");
+        return;
+    }
     steppers[CHUTE_STEPPER_CHANNEL].setSpeedLimits(16, max_speed_usteps_per_sec);
 
     // Same bin-center formula as chute.py's angleForVirtualBin() - keep the
@@ -1192,7 +1228,10 @@ void CMDH_chute_target_bin(const BusMessage* msg, BusMessage* resp) {
 
     int32_t target_position =
         (int32_t)lround(angle_norm / 360.0 * CHUTE_STEP_USTEPS_PER_REV) + correction_usteps;
-    start_chute_move_to_step_position(target_position);
+    if (!start_chute_move_to_step_position(target_position)) {
+        refuseChuteBusy(resp, "TARGET_BIN");
+        return;
+    }
 
     // Echo the resolved absolute step target back - cheap, and lets the
     // backend cross-check its own expectation against what firmware
@@ -1214,12 +1253,15 @@ void CMDH_chute_start_homing(const BusMessage* msg, BusMessage* resp) {
 }
 
 // How the last homing went: second sighting of the gap minus the first
-// (usteps, INT32_MAX if it was not seen again) and how many attempts it took.
+// (usteps, INT32_MAX if it was not seen again), how many attempts it took, how
+// far the new zero lay from the previous one, and whether that is known.
 void CMDH_chute_get_homing_result(const BusMessage* msg, BusMessage* resp) {
     (void)msg;
     memcpy(resp->payload, &chute_home_gap_diff, sizeof(chute_home_gap_diff));
-    resp->payload[sizeof(chute_home_gap_diff)] = chute_home_attempts;
-    resp->payload_length = sizeof(chute_home_gap_diff) + 1;
+    resp->payload[4] = chute_home_attempts;
+    memcpy(resp->payload + 5, &chute_home_shift, sizeof(chute_home_shift));
+    resp->payload[9] = chute_home_shift_valid ? 1 : 0;
+    resp->payload_length = 10;
 }
 
 void CMDH_chute_clear_homed(const BusMessage* msg, BusMessage* resp) {
@@ -1283,7 +1325,7 @@ const struct CommandTable chuteEncoderCmdTable = {
         {"CLEAR_HOMED", "", "", 0, VAL_chute_encoder_channel, CMDH_chute_clear_homed},
         {"START_RANDOM_STRESS", "iii", "", 12, VAL_chute_encoder_channel, CMDH_chute_start_random_stress},
         {"STOP_RANDOM_STRESS", "", "", 0, VAL_chute_encoder_channel, CMDH_chute_stop_random_stress},
-        {"GET_HOMING_RESULT", "", "iB", 0, VAL_chute_encoder_channel, CMDH_chute_get_homing_result},
+        {"GET_HOMING_RESULT", "", "iBi?", 0, VAL_chute_encoder_channel, CMDH_chute_get_homing_result},
     }}};
 
 // Table 4 (SERVO) is intentionally absent (nullptr) — servos are out of

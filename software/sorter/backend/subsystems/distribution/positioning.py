@@ -329,6 +329,9 @@ class Positioning(BaseState):
             servo_stopped = self._isDoorServoStopped()
             if not chute_stopped or not servo_stopped:
                 return None
+            verify = getattr(self.chute, "verifyArrival", None)
+            if verify is not None:
+                verify()
             self.shared.set_chute_motion(False, target_bin=self._target_address)
             if self._piece is not None and self._piece.distribution_positioned_at is None:
                 self._piece.distribution_positioned_at = time.time()
