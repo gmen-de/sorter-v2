@@ -68,15 +68,6 @@ _CONFIG_TTL_S = 1.0
 # so a legitimately tracked, genuinely stuck piece's own, faster path (held.py)
 # gets first chance to catch and report it.
 DROP_ZONE_DEADLOCK_S = 30.0
-# Once deadlocked, let the channel above push through anyway for up to this
-# much longer, watching for a second piece to appear in the drop zone (the
-# long piece has fully passed and whatever follows it is now the new, real
-# occupant) or for the zone to clear outright. Comfortably longer than one
-# piece's own length should ever take to clear at normal feed speed; past
-# this it is more likely a genuine jam than a long piece passing through, so
-# it escalates to the same piece_held incident/recovery a trackable stuck
-# piece would (_reportDropStuck).
-DROP_ZONE_PUSH_THROUGH_S = 30.0
 # zone_code for a piece in the drop zone (held.py/ordered_tracker.py's own
 # _DROP_ZONE; not shared as a named constant across these modules).
 _DROP_ZONE_CODE = 1
@@ -310,22 +301,24 @@ class PulsePerceptionFeeding(BaseState):
                 ):
                     self._held.turned(turn, now_mono)
 
-        # Fallback for the drop-zone gate deadlocking: a long piece (or one
-        # held.check() can never see -- it sits right at the frame's edge,
-        # where the channel above hands off, and _atEdge skips it) keeps
-        # in_drop true while it is still mostly on the channel above, so that
-        # channel never feeds again and the zone never clears either. A
-        # channel already reported by the per-track watch above returned by
-        # now, so this only ever runs when that path had nothing to catch.
+        # Fallback for the drop-zone gate deadlocking: a long piece (e.g. a
+        # 1x8 plate) can still be mostly on the channel above while its far
+        # end already reads in this channel's drop zone, so that channel
+        # never feeds again and the zone never clears either (this channel
+        # can't move a piece that isn't on its own rotor yet).
         #
-        # Only C1 is safe to push through a deadlock blind (DROP_ZONE_
-        # PUSH_THROUGH_S): it feeds loose bulk material with no zones of its
-        # own, so a bit more of it landing on C2 is harmless. C2 feeding C3
-        # meters single pieces into the classification hand-off -- forcing it
-        # through risks shoving a second piece in right behind the first, a
-        # double-feed into classification rather than just a crowded C2.
-        # C3's deadlock goes straight to the same incident/recovery a
-        # trackable stuck piece would (_reportDropStuck).
+        # Only C1 is safe to push through a deadlock like this: it feeds
+        # loose bulk material with no zones of its own, so a bit more of it
+        # landing on C2 is harmless, and it keeps pushing for as long as the
+        # zone stays deadlocked -- there is nothing useful an incident/
+        # recovery would add here, it would just hold the machine without
+        # freeing anything a few more degrees of C1 wouldn't. C2 feeding C3
+        # meters single pieces into the classification hand-off, where the
+        # same push-through risks a double-feed instead -- that deadlock goes
+        # straight to the same incident/recovery a trackable stuck piece
+        # would (_reportDropStuck). A channel already reported by the
+        # per-track watch above returned by now, so this only ever runs when
+        # that path had nothing to catch.
         for channel, state in ((3, c3), (2, c2)):
             above = channel - 1
             push_through_eligible = above == 1
@@ -338,13 +331,11 @@ class PulsePerceptionFeeding(BaseState):
             if since is None:
                 self._drop_stuck_since[channel] = now_mono
                 continue
-            stuck_s = now_mono - since
-            if push_through_eligible and stuck_s < DROP_ZONE_DEADLOCK_S + DROP_ZONE_PUSH_THROUGH_S:
-                self._drop_push_through[above] = stuck_s >= DROP_ZONE_DEADLOCK_S
+            if now_mono - since < DROP_ZONE_DEADLOCK_S:
                 continue
-            if stuck_s < DROP_ZONE_DEADLOCK_S:
+            if push_through_eligible:
+                self._drop_push_through[above] = True
                 continue
-            self._drop_push_through[above] = False
             if self._reportDropStuck(channel, cfg):
                 self._publishChannelStatus(channel, None, None, held=True)
                 return
@@ -534,11 +525,11 @@ class PulsePerceptionFeeding(BaseState):
 
     def _reportDropStuck(self, channel: int, cfg: PulsePerceptionConfig) -> bool:
         """Like _reportHeld, for a piece held.check() never sees: in_drop has
-        stayed true through both DROP_ZONE_DEADLOCK_S and the push-through
-        window (DROP_ZONE_PUSH_THROUGH_S) with no second piece ever showing up
-        behind it -- more likely a genuine jam than a long piece passing
-        through by now. Same incident, same recovery procedure, minus the box
-        there is none of to highlight or judge by — freed once in_drop clears
+        stayed true for DROP_ZONE_DEADLOCK_S with no trackable piece behind
+        it. Only reached for a channel whose own drop-zone deadlock has no
+        safe push-through (C3, fed by C2 -- see the push-through comment in
+        step()). Same incident, same recovery procedure, minus the box there
+        is none of to highlight or judge by — freed once in_drop clears
         instead of once a specific piece's box empties."""
         import incidents
         import recovery
