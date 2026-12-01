@@ -58,20 +58,6 @@ MIN_MOVE_SPEED_USTEPS_PER_S = 16
 # takes effect live without a restart, without hammering the filesystem.
 _CONFIG_TTL_S = 1.0
 
-# A long piece (e.g. a 1x8 plate) can still be mostly on the channel above
-# while its far end already reads in this channel's drop zone -- the normal
-# gate ("the channel above waits for this channel's drop zone to clear")
-# then deadlocks forever: this channel can't move a piece that isn't on its
-# own rotor yet, and the channel above won't feed because it thinks the drop
-# zone is still occupied. in_drop staying continuously true this long is the
-# signal to stop trusting that gate. Comfortably longer than LANDING_HELD_S
-# so a legitimately tracked, genuinely stuck piece's own, faster path (held.py)
-# gets first chance to catch and report it.
-DROP_ZONE_DEADLOCK_S = 30.0
-# zone_code for a piece in the drop zone (held.py/ordered_tracker.py's own
-# _DROP_ZONE; not shared as a named constant across these modules).
-_DROP_ZONE_CODE = 1
-
 
 class PulsePerceptionFeeding(BaseState):
     def __init__(
@@ -103,14 +89,6 @@ class PulsePerceptionFeeding(BaseState):
         # Per-channel monotonic timestamp of the last frame that reported a piece
         # in the drop zone. Drives the C2/C3 drop-zone occupancy latch.
         self._drop_seen_at: dict[int, float] = {}
-        # Per-channel monotonic timestamp of when in_drop last turned true,
-        # cleared the moment it turns false. Drives the drop-zone-deadlock
-        # handling below (DROP_ZONE_DEADLOCK_S).
-        self._drop_stuck_since: dict[int, float | None] = {}
-        # Channels (keyed by the channel ABOVE the deadlocked one: 1 for C2,
-        # 2 for C3) currently allowed to push through their own downstream's
-        # drop-zone gate because that gate has been deadlocked long enough.
-        self._drop_push_through: dict[int, bool] = {}
         # One piece in the opening at a time (exit_step.py): when each channel's
         # last move ends (wall clock, like a frame's time), the forward stroke a
         # shake still owes, and the back-offs and shakes made for the lead.
@@ -301,45 +279,6 @@ class PulsePerceptionFeeding(BaseState):
                 ):
                     self._held.turned(turn, now_mono)
 
-        # Fallback for the drop-zone gate deadlocking: a long piece (e.g. a
-        # 1x8 plate) can still be mostly on the channel above while its far
-        # end already reads in this channel's drop zone, so that channel
-        # never feeds again and the zone never clears either (this channel
-        # can't move a piece that isn't on its own rotor yet).
-        #
-        # Only C1 is safe to push through a deadlock like this: it feeds
-        # loose bulk material with no zones of its own, so a bit more of it
-        # landing on C2 is harmless, and it keeps pushing for as long as the
-        # zone stays deadlocked -- there is nothing useful an incident/
-        # recovery would add here, it would just hold the machine without
-        # freeing anything a few more degrees of C1 wouldn't. C2 feeding C3
-        # meters single pieces into the classification hand-off, where the
-        # same push-through risks a double-feed instead -- that deadlock goes
-        # straight to the same incident/recovery a trackable stuck piece
-        # would (_reportDropStuck). A channel already reported by the
-        # per-track watch above returned by now, so this only ever runs when
-        # that path had nothing to catch.
-        for channel, state in ((3, c3), (2, c2)):
-            above = channel - 1
-            push_through_eligible = above == 1
-            cleared = not state.in_drop or (push_through_eligible and self._dropZoneCount(state) >= 2)
-            if cleared:
-                self._drop_stuck_since[channel] = None
-                self._drop_push_through[above] = False
-                continue
-            since = self._drop_stuck_since.get(channel)
-            if since is None:
-                self._drop_stuck_since[channel] = now_mono
-                continue
-            if now_mono - since < DROP_ZONE_DEADLOCK_S:
-                continue
-            if push_through_eligible:
-                self._drop_push_through[above] = True
-                continue
-            if self._reportDropStuck(channel, cfg):
-                self._publishChannelStatus(channel, None, None, held=True)
-                return
-
         if cfg.enable_ch3:
             # C3's downstream is the classification channel (C4). The feeder does
             # NOT define "ready" itself — that determination is owned and exposed
@@ -411,11 +350,10 @@ class PulsePerceptionFeeding(BaseState):
 
         if cfg.enable_ch1:
             # C1 has no exit zone of its own; it just advances unless C2's drop
-            # zone is occupied -- unless that gate has deadlocked long enough
-            # to push through anyway (see DROP_ZONE_DEADLOCK_S above).
+            # zone is occupied.
             stepper = self.irl.c_channel_1_rotor_stepper
             if (
-                (c1Action(c2) == Action.ADVANCE or self._drop_push_through.get(1, False))
+                c1Action(c2) == Action.ADVANCE
                 and self._hasRoom(2, c2, cfg.ch2_max_pieces)
                 and not self._busy(stepper)
             ):
@@ -470,18 +408,6 @@ class PulsePerceptionFeeding(BaseState):
         self._channel_status[channel] = status
         self.gc.runtime_stats.observeStateTransition(f"feeder_ch{channel}", prev, status)
 
-    def _dropZoneCount(self, state) -> int:
-        """How many pieces this frame reports in the channel's drop zone --
-        2+ is this module's signal that a piece previously stuck there (long
-        enough to read as deadlocked) has fully passed: something new is now
-        behind it. Counts whatever pieces() reports regardless of track id or
-        edge position, unlike held.py's watch (a long piece spanning the
-        frame's edge is exactly the case this has to see past)."""
-        return sum(
-            1 for p in getattr(state, "pieces", ()) or ()
-            if int(getattr(p, "zone_code", 0) or 0) == _DROP_ZONE_CODE
-        )
-
     def _frameSize(self, channel: int) -> tuple[int, int] | None:
         perception_service = getattr(self.gc, "perception_service", None)
         channel_def = perception_service.channels().get(channel) if perception_service else None
@@ -520,43 +446,6 @@ class PulsePerceptionFeeding(BaseState):
                     "above": self._recoveryMotor(held.channel - 1, cfg),
                 },
                 judge=pieceGoneFrom(self.gc.perception_service, held.channel, held.box),
-            )
-        return True
-
-    def _reportDropStuck(self, channel: int, cfg: PulsePerceptionConfig) -> bool:
-        """Like _reportHeld, for a piece held.check() never sees: in_drop has
-        stayed true for DROP_ZONE_DEADLOCK_S with no trackable piece behind
-        it. Only reached for a channel whose own drop-zone deadlock has no
-        safe push-through (C3, fed by C2 -- see the push-through comment in
-        step()). Same incident, same recovery procedure, minus the box there
-        is none of to highlight or judge by — freed once in_drop clears
-        instead of once a specific piece's box empties."""
-        import incidents
-        import recovery
-        from recovery.judges import dropZoneClear
-
-        mode = incidents.handling("piece_held")
-        if mode == incidents.OFF:
-            return False
-        label = f"C{channel}"
-        if not incidents.report(
-            self.gc,
-            "piece_held",
-            subject=label,
-            channel=f"c{channel}",
-            channel_label=label,
-        ):
-            return False
-        if mode == incidents.AUTOMATIC:
-            recovery.start(
-                self.gc,
-                "landing_held",
-                kind="piece_held",
-                motors={
-                    "this": self._recoveryMotor(channel, cfg),
-                    "above": self._recoveryMotor(channel - 1, cfg),
-                },
-                judge=dropZoneClear(self.gc.perception_service, channel),
             )
         return True
 
