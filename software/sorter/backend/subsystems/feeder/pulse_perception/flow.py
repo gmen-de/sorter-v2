@@ -19,7 +19,6 @@ from .blind_arc import BlindArc, forward
 from .dispense_gate import DispenseGate
 from .exit_step import ExitStep, exitStep
 from .held import FreeTurn, HeldAtLanding, HeldPieces
-from .run_end import RunEnd, finishRun
 
 # A deliberately simple pulsing state machine on the new perception stack.
 #
@@ -83,9 +82,6 @@ class PulsePerceptionFeeding(BaseState):
         self._blind: dict[int, BlindArc] = {2: BlindArc(), 3: BlindArc()}
         # Pieces their own channel cannot move (held.py).
         self._held = HeldPieces(gc)
-        # Notices an empty hopper (run_end.py).
-        self._run_end = RunEnd()
-        self._run_over = False
         # Per-channel monotonic timestamp of the last frame that reported a piece
         # in the drop zone. Drives the C2/C3 drop-zone occupancy latch.
         self._drop_seen_at: dict[int, float] = {}
@@ -246,14 +242,6 @@ class PulsePerceptionFeeding(BaseState):
         c2 = self._latch_drop(2, c2, now_mono, cfg)
         c3 = self._latch_drop(3, c3, now_mono, cfg)
 
-        if self._run_over:
-            return
-        self._run_end.sawC2(c2)
-        if self._run_end.over(cfg.run_end_after_dry_min):
-            self._run_over = True
-            finishRun(self.gc, cfg.run_end_after_dry_min)
-            return
-
         # A piece its own channel cannot move rests on the channel next to it.
         # Where pieces land it hangs off the channel above: its incident holds
         # the machine while a recovery procedure frees it. At the exit, the
@@ -357,7 +345,7 @@ class PulsePerceptionFeeding(BaseState):
                 and self._hasRoom(2, c2, cfg.ch2_max_pieces)
                 and not self._busy(stepper)
             ):
-                fed = self._move(
+                self._move(
                     "ch1",
                     1,
                     stepper,
@@ -365,9 +353,6 @@ class PulsePerceptionFeeding(BaseState):
                     cfg.ch1_pulse_pause_ms,
                     cfg,
                 )
-                # Without a picture of C2 nobody can say that nothing arrived.
-                if fed and c2.ts != EMPTY_STATE.ts:
-                    self._run_end.fed(now_mono)
 
     def _publishChannelStatus(
         self,
@@ -678,6 +663,4 @@ class PulsePerceptionFeeding(BaseState):
         for blind in self._blind.values():
             blind.clear()
         self._held.reset()
-        self._run_end.reset()
-        self._run_over = False
         super().cleanup()
