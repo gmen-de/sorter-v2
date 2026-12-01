@@ -85,6 +85,11 @@ class PulsePerceptionFeeding(BaseState):
         # Per-channel monotonic timestamp of the last frame that reported a piece
         # in the drop zone. Drives the C2/C3 drop-zone occupancy latch.
         self._drop_seen_at: dict[int, float] = {}
+        # C1 worst-case override (see config.py's c1_worst_case_* fields):
+        # when C2's drop zone has stayed occupied this long and C3/C4
+        # have both run empty, pulse C1 regardless of C2's drop zone.
+        self._c1_worst_case_stuck_since: float | None = None
+        self._c1_worst_case_active: bool = False
         # One piece in the opening at a time (exit_step.py): when each channel's
         # last move ends (wall clock, like a frame's time), the forward stroke a
         # shake still owes, and the back-offs and shakes made for the lead.
@@ -338,15 +343,18 @@ class PulsePerceptionFeeding(BaseState):
 
         if cfg.enable_ch1:
             # C1 has no exit zone of its own; it just advances unless C2's drop
-            # zone is occupied.
+            # zone is occupied. The worst-case override (see
+            # _c1WorstCaseActive) can push through that gate once the whole
+            # line below has genuinely dried up.
             stepper = self.irl.c_channel_1_rotor_stepper
+            worst_case = self._c1WorstCaseActive(c2, c3, states.get(4, EMPTY_STATE), now_mono, cfg)
             if (
-                c1Action(c2) == Action.ADVANCE
+                (c1Action(c2) == Action.ADVANCE or worst_case)
                 and self._hasRoom(2, c2, cfg.ch2_max_pieces)
                 and not self._busy(stepper)
             ):
                 self._move(
-                    "ch1",
+                    "ch1_worst_case" if worst_case else "ch1",
                     1,
                     stepper,
                     cfg.ch1_pulse_output_deg,
@@ -445,6 +453,39 @@ class PulsePerceptionFeeding(BaseState):
             gearedMicrosteps(stepper, CHANNEL_OUTPUT_GEAR_RATIO, sign),
             speed=channelMoveSpeed(cfg, channel),
         )
+
+    def _c1WorstCaseActive(self, c2, c3, c4, now: float, cfg: PulsePerceptionConfig) -> bool:
+        """Whether the C1 worst-case override (see config.py) should pulse C1
+        regardless of C2's drop zone right now. Trips once C2's drop zone has
+        stayed continuously occupied for ``c1_worst_case_stuck_s`` with C3 and
+        C4 both empty the whole time; clears once C2 holds more than
+        ``c1_worst_case_resume_pieces`` pieces."""
+        if not cfg.c1_worst_case_enabled:
+            self._c1_worst_case_stuck_since = None
+            self._c1_worst_case_active = False
+            return False
+        if self._c1_worst_case_active:
+            if int(getattr(c2, "n_pieces", 0) or 0) > cfg.c1_worst_case_resume_pieces:
+                self.gc.logger.info("PulsePerception: C1 worst-case override resumed normal gating")
+                self._c1_worst_case_active = False
+                self._c1_worst_case_stuck_since = None
+            return self._c1_worst_case_active
+        downstream_dry = (
+            int(getattr(c3, "n_pieces", 0) or 0) == 0 and int(getattr(c4, "n_pieces", 0) or 0) == 0
+        )
+        if c2.in_drop and downstream_dry:
+            if self._c1_worst_case_stuck_since is None:
+                self._c1_worst_case_stuck_since = now
+            elif now - self._c1_worst_case_stuck_since >= cfg.c1_worst_case_stuck_s:
+                self._c1_worst_case_active = True
+                self.gc.logger.warning(
+                    "PulsePerception: C1 worst-case override tripped — C2 drop zone stuck "
+                    f"{now - self._c1_worst_case_stuck_since:.0f}s with C3/C4 empty; "
+                    "pulsing C1 regardless of C2's drop zone"
+                )
+        else:
+            self._c1_worst_case_stuck_since = None
+        return self._c1_worst_case_active
 
     def _hasRoom(self, channel: int, state, most: int) -> bool:
         """Fewer than ``most`` pieces on the channel, counting the ones it is
