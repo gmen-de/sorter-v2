@@ -128,6 +128,11 @@ class Chute:
         self._pending_move: Move | None = None
         self._sent_target_usteps: int | None = None
         self._arrived_at: float | None = None
+        # Sign of the last commanded move's delta (output degrees, before
+        # gearing - the gear ratio is always positive so the sign survives it
+        # unchanged). What a stall recovery backs away from: "the direction
+        # the chute came from" is simply the reverse of this.
+        self._last_move_direction: int = 1
         self.layout = layout
         self.num_sections = max(1, int(num_sections))
         self.section_width_deg = float(section_width_deg)
@@ -173,6 +178,10 @@ class Chute:
                 self.chute_encoder.clear_homed()
             except Exception as exc:
                 self.logger.warning(f"Chute: could not clear the firmware's homed flag: {exc}")
+
+    @property
+    def last_move_direction(self) -> int:
+        return self._last_move_direction
 
     @property
     def section_pitch_deg(self) -> float:
@@ -392,6 +401,8 @@ class Chute:
             # "encoder" mode uses.
             return self._moveToAngleEncoder(target, max_speed=max_speed, blocking=False)
         delta_stepper_angle, target = self._deltaToTarget(target)
+        if delta_stepper_angle != 0:
+            self._last_move_direction = 1 if delta_stepper_angle > 0 else -1
         current = self.current_angle
         speed = int(max_speed or self.operating_speed_microsteps_per_second)
         estimated_ms = self.stepper.estimateMoveDegreesMs(delta_stepper_angle, max_speed=speed)
@@ -431,6 +442,8 @@ class Chute:
         # For logging/duration-estimate purposes only - the firmware does
         # its own shortest-path wrap independently of this.
         delta_deg = ((target_norm - current + 180.0) % 360.0) - 180.0
+        if delta_deg != 0:
+            self._last_move_direction = 1 if delta_deg > 0 else -1
         speed = int(max_speed or self.operating_speed_microsteps_per_second)
         estimated_ms = self.stepper.estimateMoveDegreesMs(delta_deg * GEAR_RATIO, max_speed=speed)
         timeout_ms = max(1, estimated_ms + timeout_buffer_ms)
@@ -582,6 +595,8 @@ class Chute:
             return None
         current = self.current_angle
         delta_deg = ((target_angle - current + 180.0) % 360.0) - 180.0
+        if delta_deg != 0:
+            self._last_move_direction = 1 if delta_deg > 0 else -1
         speed = int(self.operating_speed_microsteps_per_second)
         estimated_ms = self.stepper.estimateMoveDegreesMs(delta_deg * GEAR_RATIO, max_speed=speed)
         timeout_ms = max(1, estimated_ms + timeout_buffer_ms)

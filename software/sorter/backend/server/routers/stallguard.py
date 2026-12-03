@@ -980,6 +980,13 @@ def clear_stepper_stall(stepper: str) -> Dict[str, Any]:
     """Clear ONE motor's stall latch (from its station page). The blocking incident
     is derived from the latch state, so it resolves on the next monitor poll once no
     motor is still latched — no separate ack needed."""
+    from subsystems.distribution import chute_stall_recovery
+
+    if chute_stall_recovery.isActive():
+        raise HTTPException(
+            status_code=409,
+            detail="Automatic chute recovery is in progress; wait for it or press Stop first.",
+        )
     target = _resolve_stepper(stepper)
     try:
         _clear_one_stall(target)
@@ -992,6 +999,14 @@ def clear_stall_incident() -> Dict[str, Any]:
     """Clear ALL motors' stall latches (the global 'Acknowledge'). Resets every
     armed driver's firmware latch + re-arms, then drops the blocking incident; the
     monitor confirms the cleared state on its next poll."""
+    from subsystems.distribution import chute_stall_recovery
+
+    if chute_stall_recovery.isActive():
+        raise HTTPException(
+            status_code=409,
+            detail="Automatic chute recovery is in progress; wait for it or press Stop first.",
+        )
+
     gc = shared_state.gc_ref
     runtime_stats = getattr(gc, "runtime_stats", None) if gc is not None else None
     if runtime_stats is None or not hasattr(runtime_stats, "clearActiveIncident"):
@@ -1019,6 +1034,14 @@ def rehome_after_stall() -> Dict[str, Any]:
     distribution while any incident is active — never commands the chute out from
     under the homing move. Only proceeds when such a hold is active, which
     guarantees the coordinator is already parked."""
+    from subsystems.distribution import chute_stall_recovery
+
+    if chute_stall_recovery.isActive():
+        raise HTTPException(
+            status_code=409,
+            detail="Automatic chute recovery is in progress; wait for it or press Stop first.",
+        )
+
     _ensure_not_homing("re-home the chute")
 
     gc = shared_state.gc_ref

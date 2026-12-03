@@ -33,6 +33,7 @@ import time
 
 import fleet_telemetry
 from global_config import GlobalConfig
+from subsystems.distribution import chute_stall_recovery
 
 STEPPER_STALL_INCIDENT_KIND = "stepper_stall"
 CHUTE_NEEDS_HOMING_INCIDENT_KIND = "chute_needs_homing"
@@ -121,6 +122,16 @@ class StepperStallMonitor:
         chute_unhomed = chute is not None and not bool(getattr(chute, "homed", True))
         self._sync_incident(now_stalled, chute_unhomed, self._controller_live())
 
+        # A fresh stall specifically on the chute's own stepper: try the
+        # bounded auto-recovery the operator specified (chute_stall_recovery.py)
+        # before anyone's hands are needed. Runs after _sync_incident above,
+        # so the incident (and the coordinator's resulting pause) is already
+        # in place by the time its first hardware command goes out.
+        if newly and chute is not None and not chute_stall_recovery.isActive():
+            chute_stepper_name = getattr(getattr(chute, "stepper", None), "name", None)
+            if chute_stepper_name is not None and chute_stepper_name in newly:
+                chute_stall_recovery.start(self._gc, chute)
+
     def _request_pause_if_running(self) -> None:
         try:
             import server.shared_state as shared_state
@@ -166,6 +177,10 @@ class StepperStallMonitor:
     def _sync_incident(
         self, stalled: set[str], chute_unhomed: bool, controller_live: bool
     ) -> None:
+        if chute_stall_recovery.isActive():
+            # The recovery thread owns the incident (and is publishing its own
+            # progress onto it) while it runs; don't stomp that every poll.
+            return
         rs = self._gc.runtime_stats
         active = rs.activeIncident()
         active_kind = active.get("kind") if isinstance(active, dict) else None
