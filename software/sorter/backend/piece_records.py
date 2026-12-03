@@ -1219,19 +1219,36 @@ def getAggregates(gc: Any, *, days: int = 365) -> dict[str, Any]:
 
 
 def rateBuckets(since: float, bucket_s: float) -> list[dict[str, Any]]:
-    """Pieces seen, classified and multi-dropped per ``bucket_s`` since ``since``
-    (epoch seconds): the dashboard's rate graph. Buckets with no pieces are
-    left out."""
+    """Pieces seen, classified, multi-dropped and exited per ``bucket_s`` since
+    ``since`` (epoch seconds): the dashboard's rate graph. Buckets with no
+    pieces are left out.
+
+    "exited" is a piece that settled (its classification is no longer
+    pending/in flight) with no bin of its own (``bin_x IS NULL``) — it was
+    routed to the discard, which is either the operator-configured exit bin
+    or, without one, the chute's open bottom (``_passthrough`` in
+    subsystems/distribution/positioning.py sets ``destination_bin = None``
+    for both, on purpose: "the exit bin is the discard ... counts nothing").
+    That is a different, larger set than "not classified": a piece can be
+    successfully classified and still have no matching bin rule, so it
+    settles unclassified-looking here too."""
     bucket_s = max(10.0, float(bucket_s))
     with _connection() as conn:
         rows = conn.execute(
             "SELECT CAST((seen_at - ?) / ? AS INTEGER) AS b, COUNT(*), "
             "SUM(classification_status = 'classified'), "
-            "SUM(classification_status = 'multi_drop_fail') "
+            "SUM(classification_status = 'multi_drop_fail'), "
+            "SUM(bin_x IS NULL AND classification_status NOT IN ('pending', 'classifying')) "
             "FROM piece_records WHERE dead = 0 AND seen_at >= ? GROUP BY b ORDER BY b",
             (since, bucket_s, since),
         ).fetchall()
     return [
-        {"t": since + b * bucket_s, "seen": seen, "classified": classified or 0, "multi_drop": multi or 0}
-        for b, seen, classified, multi in rows
+        {
+            "t": since + b * bucket_s,
+            "seen": seen,
+            "classified": classified or 0,
+            "multi_drop": multi or 0,
+            "exited": exited or 0,
+        }
+        for b, seen, classified, multi, exited in rows
     ]
