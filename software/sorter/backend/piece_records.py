@@ -1218,6 +1218,32 @@ def getAggregates(gc: Any, *, days: int = 365) -> dict[str, Any]:
     return result
 
 
+def exitedPartCountsSince(since: float) -> dict[str, Any]:
+    """The pieces that went to the exit (no bin of their own, see rateBuckets)
+    since ``since`` (epoch seconds), counted per part number as classified:
+    {"parts": [(part_id, part_name, pieces), ...], "unidentified": n}, where
+    unidentified are the exited pieces with no part number at all."""
+    exited = (
+        "dead = 0 AND bin_x IS NULL AND seen_at >= ? "
+        "AND classification_status NOT IN ('pending', 'classifying')"
+    )
+    with _connection() as conn:
+        rows = conn.execute(
+            f"SELECT part_id, MAX(part_name), COUNT(*) FROM piece_records WHERE {exited} "
+            "AND part_id IS NOT NULL AND part_id <> '' GROUP BY part_id",
+            (float(since),),
+        ).fetchall()
+        unidentified = conn.execute(
+            f"SELECT COUNT(*) FROM piece_records WHERE {exited} "
+            "AND (part_id IS NULL OR part_id = '')",
+            (float(since),),
+        ).fetchone()[0]
+    return {
+        "parts": [(str(r[0]), r[1], int(r[2])) for r in rows],
+        "unidentified": int(unidentified or 0),
+    }
+
+
 def rateBuckets(since: float, bucket_s: float) -> list[dict[str, Any]]:
     """Pieces seen, classified, multi-dropped and exited per ``bucket_s`` since
     ``since`` (epoch seconds): the dashboard's rate graph. Buckets with no

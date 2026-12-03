@@ -17,8 +17,11 @@ from bin_contents import start_new_sorting_session
 from local_state import get_hive_config, get_sorting_profile_sync_state, set_sorting_profile_sync_state
 from server import shared_state
 from server.hive_models import HiveClient, HiveError
+from resort_profile import buildArtifact, groupByShape, parseTimestamp, resortNames
 from sorting_profile import profileSummary
 from server.routers.bins import (
+    assign_ranked_categories,
+    assignable_bins,
     clear_bin_category_assignments,
     _current_bin_categories,
     _apply_and_persist_bin_categories,
@@ -733,6 +736,116 @@ def upload_local_sorting_profile(payload: UploadLocalSortingProfilePayload) -> d
         "ok": True,
         "profile": _local_profile_entry(dest, None, None),
         "local_profiles": _list_local_profiles(),
+    }
+
+
+# ─── Resort: a profile from what went to the exit ──────────────────────────
+
+
+def _resort_since() -> tuple[float, dict[str, Any]]:
+    """Since when the running profile sorts (it was put in place then), and
+    the sync state that says so."""
+    sync_state = get_sorting_profile_sync_state() or {}
+    since = parseTimestamp(sync_state.get("activated_at")) or parseTimestamp(sync_state.get("applied_at"))
+    if since is None:
+        raise HTTPException(status_code=400, detail="This machine does not know when its profile was put in place.")
+    return since, sync_state
+
+
+def _resort_shapes(since: float) -> tuple[list[dict[str, Any]], int, int]:
+    """The shapes that went to the exit since ``since``, most pieces first;
+    the exited pieces that had a part number, and those that had none."""
+    import piece_records
+
+    counts = piece_records.exitedPartCountsSince(since)
+    shapes = groupByShape(counts["parts"])
+    return shapes, sum(shape["pieces"] for shape in shapes), counts["unidentified"]
+
+
+@router.get("/api/sorting-profiles/resort/preview")
+def preview_resort_profile() -> dict[str, Any]:
+    """What a resort profile made now would hold: the shapes that went to the
+    exit since the running profile was put in place, and how many bins they
+    would get. Nothing changes."""
+    since, sync_state = _resort_since()
+    shapes, pieces, unidentified = _resort_shapes(since)
+    bins = len(assignable_bins(not_in_inventory=False, skip_pinned=True))
+    return {
+        "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat(),
+        "profile_name": sync_state.get("profile_name"),
+        "exited_pieces": pieces + unidentified,
+        "identified_pieces": pieces,
+        "unidentified_pieces": unidentified,
+        "shape_count": len(shapes),
+        "bin_count": bins,
+        # The pieces whose shape gets a bin of its own.
+        "pieces_with_a_bin": sum(shape["pieces"] for shape in shapes[:bins]),
+        "shapes": shapes,
+    }
+
+
+class CreateResortProfilePayload(BaseModel):
+    # The shapes (bare part numbers, as the preview lists them) to put in the
+    # profile; None takes every one. The rest go to the exit again.
+    shapes: list[str] | None = None
+
+
+@router.post("/api/sorting-profiles/resort")
+def create_resort_profile(payload: CreateResortProfilePayload | None = None) -> dict[str, Any]:
+    """Make the resort profile, keep it as a local profile and put it in
+    place: the bins are emptied and the shapes with the most pieces get one
+    bin each, the biggest bins first."""
+    if shared_state.gc_ref is None:
+        raise HTTPException(status_code=500, detail="Global config not initialized.")
+    since, sync_state = _resort_since()
+    shapes, pieces, unidentified = _resort_shapes(since)
+    if payload is not None and payload.shapes is not None:
+        chosen = set(payload.shapes)
+        shapes = [shape for shape in shapes if shape["part_id"] in chosen]
+        pieces = sum(shape["pieces"] for shape in shapes)
+    if not shapes:
+        raise HTTPException(status_code=400, detail="No identified piece went to the exit since this profile was put in place, or none was chosen.")
+
+    previous_resort = None
+    path = _active_profile_path()
+    if path and os.path.exists(path):
+        try:
+            previous_resort = profileSummary(path).get("resort")
+        except (OSError, ValueError):
+            previous_resort = None
+    original, name, round_ = resortNames(sync_state.get("profile_name"), previous_resort)
+    now = datetime.now(timezone.utc).isoformat()
+    artifact = buildArtifact(
+        shapes,
+        name=name,
+        description=(
+            f"{len(shapes)} part shapes from {pieces} pieces that went to the exit under "
+            f"{sync_state.get('profile_name') or 'the last profile'}. Colour and mold version do not matter."
+        ),
+        resort={
+            "of": original,
+            "round": round_,
+            "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat(),
+            "created_at": now,
+            "pieces": pieces,
+            "unidentified_pieces": unidentified,
+        },
+    )
+    dest = _unique_local_path(name)
+    _atomic_write_json(str(dest), artifact)
+
+    applied = apply_local_sorting_profile(
+        ApplyLocalSortingProfilePayload(filename=dest.name, preassign_mode="empty")
+    )
+    placed = assign_ranked_categories([rule["id"] for rule in artifact["rules"]])
+    return {
+        **applied,
+        "filename": dest.name,
+        "profile_name": name,
+        "shape_count": len(shapes),
+        "assigned_bins": len(placed),
+        "pieces_with_a_bin": sum(shape["pieces"] for shape in shapes[: len(placed)]),
+        "identified_pieces": pieces,
     }
 
 

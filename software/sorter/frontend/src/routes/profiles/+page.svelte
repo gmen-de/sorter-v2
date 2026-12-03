@@ -10,6 +10,7 @@
 	import ProfileCardSkeleton from '$lib/components/profiles/ProfileCardSkeleton.svelte';
 	import ProfileDetailsModal from '$lib/components/profiles/ProfileDetailsModal.svelte';
 	import ProfilePagination from '$lib/components/profiles/ProfilePagination.svelte';
+	import ResortModal from '$lib/components/profiles/ResortModal.svelte';
 	import RouteCheckPanel from '$lib/components/profiles/RouteCheckPanel.svelte';
 	import Alert from '$lib/components/ui/Alert.svelte';
 	import Button from '$lib/components/ui/Button.svelte';
@@ -21,6 +22,7 @@
 	import {
 		applyLocalProfile,
 		applyProfile,
+		createResortProfile,
 		deleteLocalProfile,
 		fetchLocalLibrary,
 		fetchLocalProfileMeta,
@@ -83,6 +85,8 @@
 	let metadataLoading = $state(false);
 	let metadataError = $state<string | null>(null);
 	let updating = $state(false);
+	let resortOpen = $state(false);
+	let resortCreating = $state(false);
 
 	function baseUrl(): string {
 		return (
@@ -507,6 +511,29 @@
 		}
 	}
 
+	// Make the resort profile from what went to the exit and put it in place.
+	async function confirmResort(shapes: string[]) {
+		resortCreating = true;
+		error = null;
+		success = null;
+		warning = null;
+		try {
+			const result = await createResortProfile(baseUrl(), shapes);
+			resortOpen = false;
+			success =
+				`Using ${result.profile_name}: ${result.assigned_bins} of ${result.shape_count} part shapes ` +
+				`have a bin, ${result.pieces_with_a_bin} of ${result.identified_pieces} pieces. ` +
+				`Put what came out of the exit back in the feeder.`;
+			await sortingProfileStore.reload(baseUrl());
+			await loadLibrary();
+		} catch (e: unknown) {
+			error = e instanceof Error ? e.message : 'Could not make the resort profile';
+			resortOpen = false;
+		} finally {
+			resortCreating = false;
+		}
+	}
+
 	async function confirmDeleteLocal() {
 		const profile = pendingDelete;
 		if (!profile) return;
@@ -850,6 +877,7 @@
 					{updating}
 					onUpdate={() => void updateActiveProfile()}
 					onOpenBins={() => void openActiveBins()}
+					onResort={() => (resortOpen = true)}
 				/>
 				<RouteCheckPanel baseUrl={baseUrl()} />
 			</div>
@@ -1025,6 +1053,13 @@
 		</Button>
 	{/snippet}
 </Modal>
+
+<ResortModal
+	bind:open={resortOpen}
+	baseUrl={baseUrl()}
+	creating={resortCreating}
+	onConfirm={(shapes) => void confirmResort(shapes)}
+/>
 
 <Modal bind:open={localDeleteOpen} title="Delete the local profile" size="sm">
 	{#if pendingDelete !== null}

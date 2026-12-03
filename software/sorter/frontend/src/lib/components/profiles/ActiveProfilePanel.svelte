@@ -2,6 +2,7 @@
 	// The profile this machine sorts with now: which one and which version, what
 	// it sorts into, and a notice when Hive has a newer version of it.
 	import Boxes from '@lucide/svelte/icons/boxes';
+	import Recycle from '@lucide/svelte/icons/recycle';
 	import Alert from '$lib/components/ui/Alert.svelte';
 	import Badge from '$lib/components/ui/Badge.svelte';
 	import Button from '$lib/components/ui/Button.svelte';
@@ -19,9 +20,11 @@
 		updating: boolean;
 		onUpdate: () => void;
 		onOpenBins: () => void;
+		// Make a profile from what went to the exit under this one.
+		onResort: () => void;
 	};
 
-	let { syncState, localProfile, metadata, update, updating, onUpdate, onOpenBins }: Props =
+	let { syncState, localProfile, metadata, update, updating, onUpdate, onOpenBins, onResort }: Props =
 		$props();
 
 	const name = $derived(syncState?.profile_name ?? localProfile?.name ?? metadata?.name ?? null);
@@ -55,6 +58,7 @@
 
 <Panel title="On this machine" description="The profile this machine sorts with now.">
 	{#snippet actions()}
+		<Button size="sm" icon={Recycle} onclick={onResort}>Sort the leftovers</Button>
 		<Button size="sm" icon={Boxes} onclick={onOpenBins}>See its categories</Button>
 	{/snippet}
 	<div class="flex flex-col gap-3">

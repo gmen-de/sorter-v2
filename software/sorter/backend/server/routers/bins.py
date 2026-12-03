@@ -298,6 +298,56 @@ def set_not_in_inventory_mode(
     return {"ok": True, "scope": scope, "enabled": enabled, "not_in_inventory_bin_count": total}
 
 
+def assignable_bins(*, not_in_inventory: bool, skip_pinned: bool = False) -> list[tuple[int, int, int]]:
+    """The bins a category may be given, as (layer, section, bin): every bin of
+    an enabled layer and section in the given not-in-inventory pool, never the
+    exit bin (it is the discard), and with ``skip_pinned`` none that has part
+    ids pinned to it. Bottom layers first (they hold the larger bins), then
+    section and bin order."""
+    flags = _current_not_in_inventory()
+    pins = _current_bin_part_patterns() if skip_pinned else None
+    exit_bin = get_exit_bin()
+    exit_address = (
+        (exit_bin["layer_index"], exit_bin["section_index"], exit_bin["bin_index"])
+        if isinstance(exit_bin, dict)
+        else None
+    )
+    out: list[tuple[int, int, int]] = []
+    for li, layer in enumerate(getBinLayout().layers):
+        if not getattr(layer, "enabled", True):
+            continue
+        section_flags = layer.section_enabled or [True] * len(layer.sections)
+        for si, section in enumerate(layer.sections):
+            if si < len(section_flags) and not section_flags[si]:
+                continue
+            for bi in range(len(section)):
+                if (li, si, bi) == exit_address:
+                    continue
+                if bool(flags[li][si][bi]) != not_in_inventory:
+                    continue
+                if pins is not None and pins[li][si][bi]:
+                    continue
+                out.append((li, si, bi))
+    out.sort(key=lambda t: (-t[0], t[1], t[2]))
+    return out
+
+
+def assign_ranked_categories(category_ids: list[str]) -> list[dict[str, Any]]:
+    """Give the first categories one bin each, most important first, in the
+    order assignable_bins lists them (biggest bins first). The bins left out
+    keep no category; categories past the last bin get none. Which category
+    went where, in order."""
+    targets = assignable_bins(not_in_inventory=False, skip_pinned=True)
+    categories = _current_bin_categories()
+    placed: list[dict[str, Any]] = []
+    for (li, si, bi), category in zip(targets, category_ids):
+        categories[li][si][bi] = [category]
+        placed.append({"category_id": category, "bin": [li, si, bi]})
+    if placed:
+        _apply_and_persist_bin_categories(categories)
+    return placed
+
+
 def auto_assign_bins(*, overlap: bool, window_days: float = 7.0) -> dict[str, Any]:
     # Rank the active profile's categories by how many recently-distributed
     # pieces hit them (re-mapped through the CURRENT profile, since the profile
@@ -324,28 +374,9 @@ def auto_assign_bins(*, overlap: bool, window_days: float = 7.0) -> dict[str, An
             tally[cat] += 1
     ranked = [cat for cat, _ in tally.most_common()]
 
-    flags = _current_not_in_inventory()
     current = _current_bin_categories()
-    layout_config = getBinLayout()
-
-    def _pool_targets(want_nii: bool) -> list[tuple[int, int, int]]:
-        out: list[tuple[int, int, int]] = []
-        for li, layer in enumerate(layout_config.layers):
-            if not getattr(layer, "enabled", True):
-                continue
-            section_flags = layer.section_enabled or [True] * len(layer.sections)
-            for si, section in enumerate(layer.sections):
-                if si < len(section_flags) and not section_flags[si]:
-                    continue
-                for bi in range(len(section)):
-                    if bool(flags[li][si][bi]) == want_nii:
-                        out.append((li, si, bi))
-        # Bottom layers first (they hold the larger bins), then section/bin order.
-        out.sort(key=lambda t: (-t[0], t[1], t[2]))
-        return out
-
-    normal_targets = _pool_targets(False)
-    nii_targets = _pool_targets(True)
+    normal_targets = assignable_bins(not_in_inventory=False)
+    nii_targets = assignable_bins(not_in_inventory=True)
 
     new_cats = [[[list(b) for b in sec] for sec in layer] for layer in current]
     for li, si, bi in normal_targets + nii_targets:
