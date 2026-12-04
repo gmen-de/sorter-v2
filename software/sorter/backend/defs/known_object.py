@@ -193,6 +193,11 @@ class KnownObject:
     # The layer this piece would have been distributed to before being
     # rejected for size (when too_big_for_layer is set).
     intended_layer_index: Optional[int] = None
+    # The layer whose door the piece falls to once dropped (0 = topmost), set
+    # when the chute is aimed for it; the number of layers when it falls past
+    # every layer to the open bottom. Picks the chute settle wait
+    # (subsystems/distribution/settle_config.py). None: not known.
+    drop_layer_index: Optional[int] = None
     destination_bin: Optional[Tuple[int, int, int]] = None
     thumbnail: Optional[str] = None
     latest_captured_crop: Optional[str] = None

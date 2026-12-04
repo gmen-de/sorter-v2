@@ -9,6 +9,7 @@ from irl.config import IRLInterface
 from global_config import GlobalConfig
 from utils.event import knownObjectToEvent
 from defs.known_object import PieceStage
+from .settle_config import settleMsFor
 
 
 # Physics-derived settle wait, replacing a flat 2000ms for every layer -
@@ -116,9 +117,12 @@ class Sending(BaseState):
                     self.shared.set_distribution_gate(True, reason=None)
                     return DistributionState.IDLE
                 return None
-            self._settle_ms = chuteSettleMsForPiece(
-                getattr(self.piece, "intended_layer_index", None),
-                self._settleAdjustMsForLayer(getattr(self.piece, "intended_layer_index", None)),
+            # The live setting (Settings > Tuning > Chute settle wait): one
+            # wait for every piece unless its layer or the open bottom has its
+            # own. The physics-derived per-layer times above are shown on the
+            # storage-layers page only; they proved too short in practice.
+            self._settle_ms = float(
+                settleMsFor(getattr(self.piece, "drop_layer_index", None), self._layerCount())
             )
 
         elapsed_ms = (now - self.start_time) * 1000
@@ -130,7 +134,7 @@ class Sending(BaseState):
         # Commit the piece once (stats, event, recorder) — must not repeat
         # even if we decide to hold the gate for additional cooldown below.
         if not self._committed:
-            self.logger.info(f"Sending: settle complete ({elapsed_ms:.0f}ms)")
+            self.logger.info(f"Sending: settle complete ({elapsed_ms:.0f}ms, wait {settle_ms:.0f}ms)")
             self._setOccupancyState("sending.commit_piece")
             if self.piece and self._alreadyCommitted(self.piece):
                 # The drop slot still holds the piece committed on an earlier
@@ -168,17 +172,11 @@ class Sending(BaseState):
         self.shared.set_distribution_gate(True, reason=None)
         return DistributionState.IDLE
 
-    def _settleAdjustMsForLayer(self, layer_index: Optional[int]) -> int:
-        if layer_index is None or layer_index < 0:
-            return 0
+    def _layerCount(self) -> Optional[int]:
         try:
-            layers = self.irl.distribution_layout.layers
-            if 0 <= layer_index < len(layers):
-                adjust = getattr(layers[layer_index], "settle_adjust_ms", 0)
-                return int(adjust) if isinstance(adjust, int) and not isinstance(adjust, bool) else 0
+            return len(self.irl.distribution_layout.layers)
         except Exception:
-            pass
-        return 0
+            return None
 
     @staticmethod
     def _alreadyCommitted(piece) -> bool:

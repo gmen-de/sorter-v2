@@ -227,6 +227,11 @@ export const tuningNavItems: SettingsNavItem[] = [
 		icon: SlidersHorizontal
 	},
 	{
+		href: '/settings/tuning/chute-settle',
+		label: 'Chute settle wait',
+		icon: SlidersHorizontal
+	},
+	{
 		href: '/settings/tuning/object-tracker',
 		label: 'Object tracker',
 		icon: SlidersHorizontal
