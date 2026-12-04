@@ -161,3 +161,72 @@ def test_second_start_while_active_is_a_no_op():
     assert not chute_stall_recovery.start(gc, chute)
     chute_stall_recovery.stop()
     _wait_until_idle()
+
+
+def _fake_machine(monkeypatch, state: str = "paused"):
+    """The controller and command queue the resume goes through."""
+    import queue
+
+    import server.shared_state as shared_state
+
+    commands: queue.Queue = queue.Queue()
+    controller = SimpleNamespace(state=SimpleNamespace(value=state))
+    monkeypatch.setattr(shared_state, "controller_ref", controller, raising=False)
+    monkeypatch.setattr(shared_state, "command_queue", commands, raising=False)
+    monkeypatch.setattr(shared_state, "hardware_state", "ready", raising=False)
+    return commands
+
+
+def _tags(commands) -> list[str]:
+    out = []
+    while not commands.empty():
+        out.append(commands.get_nowait().tag)
+    return out
+
+
+def test_a_stall_that_paused_a_running_machine_sets_it_sorting_again(monkeypatch):
+    commands = _fake_machine(monkeypatch)
+    chute = _FakeChute(home_results=[True])
+    gc = _fake_gc({"kind": "stepper_stall"})
+
+    assert chute_stall_recovery.start(gc, chute, resume_after=True)
+    _wait_until_idle()
+
+    assert _tags(commands) == ["resume"]
+
+
+def test_a_machine_that_was_not_sorting_stays_paused(monkeypatch):
+    commands = _fake_machine(monkeypatch)
+    chute = _FakeChute(home_results=[True])
+    gc = _fake_gc({"kind": "stepper_stall"})
+
+    assert chute_stall_recovery.start(gc, chute)
+    _wait_until_idle()
+
+    assert _tags(commands) == []
+
+
+def test_no_resume_while_another_incident_holds_the_machine(monkeypatch):
+    commands = _fake_machine(monkeypatch)
+    chute = _FakeChute(home_results=[True])
+    gc = _fake_gc({"kind": "stepper_stall"})
+    # Clearing ours leaves another motor's stall in the slot.
+    gc.runtime_stats.clearActiveIncident = lambda kind=None, resolved_by=None: gc.runtime_stats.setActiveIncident(
+        {"kind": "stepper_stall", "steppers": ["c3"]}
+    )
+
+    assert chute_stall_recovery.start(gc, chute, resume_after=True)
+    _wait_until_idle()
+
+    assert _tags(commands) == []
+
+
+def test_no_resume_when_the_recovery_gives_up(monkeypatch):
+    commands = _fake_machine(monkeypatch)
+    chute = _FakeChute(home_results=[False] * 10)
+    gc = _fake_gc({"kind": "stepper_stall"})
+
+    assert chute_stall_recovery.start(gc, chute, resume_after=True)
+    _wait_until_idle()
+
+    assert _tags(commands) == []

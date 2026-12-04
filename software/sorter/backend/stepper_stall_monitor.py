@@ -100,6 +100,10 @@ class StepperStallMonitor:
 
         # 2) Rising edges: a newly stalled motor lost steps -> drop its home ref.
         newly = now_stalled - self._prev_stalled
+        # Whether the machine was sorting when this stall came, read before the
+        # pause below is asked for: a chute recovery that works sets it sorting
+        # again only then, never after the operator had paused it.
+        was_running = bool(newly) and self._controller_running()
         if newly:
             self._gc.logger.error(f"Stepper stall detected on {sorted(newly)}.")
             self._invalidate_home(irl, newly)
@@ -130,7 +134,16 @@ class StepperStallMonitor:
         if newly and chute is not None and not chute_stall_recovery.isActive():
             chute_stepper_name = getattr(getattr(chute, "stepper", None), "name", None)
             if chute_stepper_name is not None and chute_stepper_name in newly:
-                chute_stall_recovery.start(self._gc, chute)
+                chute_stall_recovery.start(self._gc, chute, resume_after=was_running)
+
+    def _controller_running(self) -> bool:
+        try:
+            import server.shared_state as shared_state
+
+            controller = shared_state.controller_ref
+            return getattr(getattr(controller, "state", None), "value", None) == "running"
+        except Exception:
+            return False
 
     def _request_pause_if_running(self) -> None:
         try:

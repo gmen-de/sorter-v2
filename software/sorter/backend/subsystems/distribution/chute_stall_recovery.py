@@ -49,16 +49,17 @@ def isActive() -> bool:
         return _thread is not None and _thread.is_alive()
 
 
-def start(gc: Any, chute: Any) -> bool:
+def start(gc: Any, chute: Any, *, resume_after: bool = False) -> bool:
     """Start the recovery for the chute's own stall. False if one is already
-    running (never two at once)."""
+    running (never two at once). ``resume_after``: the machine was sorting
+    when the stall paused it, so a recovery that works sets it sorting again."""
     global _thread
     with _lock:
         if _thread is not None and _thread.is_alive():
             return False
         _stop_event.clear()
         _thread = threading.Thread(
-            target=_run, args=(gc, chute), name="ChuteStallRecovery", daemon=True
+            target=_run, args=(gc, chute, resume_after), name="ChuteStallRecovery", daemon=True
         )
         _thread.start()
         return True
@@ -107,6 +108,36 @@ def _clearOurIncident(gc: Any) -> None:
     kind = active.get("kind") if isinstance(active, dict) else None
     if kind in _OUR_KINDS:
         runtime_stats.clearActiveIncident(kind=kind, resolved_by="recovery")
+
+
+def _resumeSorting(gc: Any, logger: Any) -> bool:
+    """Set the machine sorting again, the way the Resume button does, once
+    nothing holds it: no incident left (another motor may still be stalled,
+    or something else took the slot), the hardware ready, the machine paused.
+    True if the resume was sent."""
+    try:
+        import server.shared_state as shared_state
+        from defs.events import ResumeCommandData, ResumeCommandEvent
+    except Exception:
+        return False
+    runtime_stats = getattr(gc, "runtime_stats", None)
+    if runtime_stats is not None and isinstance(runtime_stats.activeIncident(), dict):
+        logger.warning("Chute stall recovery: not resuming, another incident is active")
+        return False
+    if getattr(shared_state, "hardware_state", "ready") != "ready":
+        logger.warning("Chute stall recovery: not resuming, the hardware is not ready")
+        return False
+    controller = shared_state.controller_ref
+    state = getattr(getattr(controller, "state", None), "value", None)
+    if controller is None or state != "paused":
+        logger.info(f"Chute stall recovery: not resuming, the machine is {state}")
+        return False
+    queue = shared_state.command_queue
+    if queue is None:
+        return False
+    queue.put(ResumeCommandEvent(tag="resume", data=ResumeCommandData()))
+    logger.info("Chute stall recovery: resumed sorting")
+    return True
 
 
 def _waitStopped(stepper: Any, stop_event: threading.Event, timeout_s: float = 30.0) -> bool:
@@ -171,7 +202,7 @@ def _clearLatch(chute: Any) -> None:
         chute.logger.warning(f"Chute stall recovery: could not clear the latch: {exc}")
 
 
-def _run(gc: Any, chute: Any) -> None:
+def _run(gc: Any, chute: Any, resume_after: bool = False) -> None:
     logger = chute.logger
     logger.info("Chute stall recovery: starting (stall detected on the chute)")
 
@@ -211,6 +242,8 @@ def _run(gc: Any, chute: Any) -> None:
         if homed:
             logger.info(f"Chute stall recovery: re-homed on attempt {attempt}/{MAX_ATTEMPTS}; resuming")
             _clearOurIncident(gc)
+            if resume_after:
+                _resumeSorting(gc, logger)
             return
 
         logger.warning(f"Chute stall recovery: attempt {attempt}/{MAX_ATTEMPTS} failed to re-home")
