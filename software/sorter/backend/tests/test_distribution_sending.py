@@ -12,6 +12,7 @@ from subsystems.distribution.sending import (
     FALLBACK_SETTLE_MS,
     MISSING_DROP_PIECE_GRACE_MS,
     Sending,
+    chuteSettleMsForLayer,
 )
 from subsystems.distribution.states import DistributionState
 from subsystems.shared_variables import SharedVariables
@@ -135,6 +136,22 @@ class SendingChuteReopenGateTests(unittest.TestCase):
         next_state = sending.step()
         self.assertEqual(DistributionState.IDLE, next_state)
         self.assertTrue(shared.get_distribution_ready())
+
+    def test_settle_follows_the_layer_the_chute_was_aimed_at(self) -> None:
+        # A piece aimed at a bin waits its layer's settle time, not the flat
+        # fallback; one falling to the open bottom waits for the full depth.
+        for drop_layer in (0, 3, 5):
+            transport = self._mkTransportWithDrop(tracked_global_id=7)
+            transport._exit_piece.drop_layer_index = drop_layer  # noqa: SLF001
+            shared = self._mkSharedWithTransport(transport)
+            gc = _GlobalConfig()
+            sending = _mkSending(cooldown_s=0.0, shared=shared, event_queue=queue.Queue(), gc=gc)
+            self.assertIsNone(sending.step())
+            expected_ms = chuteSettleMsForLayer(drop_layer)
+            self.assertAlmostEqual(expected_ms, sending._settle_ms)  # noqa: SLF001
+            self.assertLess(expected_ms, FALLBACK_SETTLE_MS)
+            sending.start_time = time.time() - (expected_ms / 1000.0) - 0.01
+            self.assertEqual(DistributionState.IDLE, sending.step())
 
     def test_missing_drop_piece_reopens_after_grace(self) -> None:
         transport = ClassificationChannelTransport()
