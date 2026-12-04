@@ -424,7 +424,6 @@ class Positioning(BaseState):
         piece.distributing_at = time.time()
         piece.distribution_target_selected_at = piece.distributing_at
         piece.category_id = category_id
-        piece.drop_layer_index = address.layer_index
         # The exit bin is the discard: nothing that goes into it is booked to a
         # bin, so it keeps no contents and counts nothing.
         piece.destination_bin = (
@@ -849,8 +848,6 @@ class Positioning(BaseState):
         piece.distribution_target_selected_at = piece.distributing_at
         piece.category_id = category_id
         piece.destination_bin = None
-        # Falls past every layer, open or not, to the bottom.
-        piece.drop_layer_index = len(getattr(self.layout, "layers", []))
         piece.updated_at = time.time()
         self._piece = piece
         self.event_queue.put(knownObjectToEvent(piece))

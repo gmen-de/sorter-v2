@@ -116,11 +116,9 @@ class Sending(BaseState):
                     self.shared.set_distribution_gate(True, reason=None)
                     return DistributionState.IDLE
                 return None
-            # The layer the chute was aimed at. (intended_layer_index is the
-            # bin a too-big piece was turned away from, not where it fell.)
-            drop_layer = getattr(self.piece, "drop_layer_index", None)
             self._settle_ms = chuteSettleMsForPiece(
-                drop_layer, self._settleAdjustMsForLayer(drop_layer)
+                getattr(self.piece, "intended_layer_index", None),
+                self._settleAdjustMsForLayer(getattr(self.piece, "intended_layer_index", None)),
             )
 
         elapsed_ms = (now - self.start_time) * 1000
