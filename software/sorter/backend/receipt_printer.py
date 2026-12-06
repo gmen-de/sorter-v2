@@ -480,6 +480,44 @@ def buildBinInventory(
 _inventory_lock = threading.Lock()
 
 
+def bookBinInventory(
+    layer_index: int,
+    section_index: int,
+    bin_index: int,
+    items: list[dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+) -> tuple[str | None, bool]:
+    """Gives an emptied bin's parts their inventory number (ZIP0004), and
+    prints the inventory when the printer and the inventory print are both on.
+    Returns (number, printed): the number is None only when the bin holds
+    nothing. With the printer off the number is still handed out, so the parts
+    still get their bag in StudSphere. Raises PrinterError when the printer is
+    on but didn't take it; the number is only used up on success."""
+    import local_state
+    import piece_records
+
+    settings = settings or getSettings()
+    if not items:
+        return None, False
+    prints = bool(settings["enabled"] and settings["bin_inventory_on_empty"])
+    with _inventory_lock:
+        sequence = local_state.get_bin_inventory_next_number()
+        number = inventoryNumber(settings["bin_inventory_prefix"], sequence)
+        if prints:
+            names = piece_records.partNames([str(i.get("part_id") or "") for i in items])
+            data = buildBinInventory(
+                settings,
+                number=number,
+                label=binLabel(layer_index, section_index, bin_index),
+                items=items,
+                part_names=names,
+                date=datetime.date.today(),
+            )
+            _send(settings, data)
+        local_state.set_bin_inventory_next_number(sequence + 1)
+    return number, prints
+
+
 def printBinInventory(
     layer_index: int,
     section_index: int,
@@ -491,24 +529,7 @@ def printBinInventory(
     the inventory print are both on and the bin holds anything. Returns the
     number it printed, or None when it printed nothing. Raises PrinterError
     when the printer didn't take it; the number is only used up on success."""
-    import local_state
-    import piece_records
-
     settings = settings or getSettings()
     if not (settings["enabled"] and settings["bin_inventory_on_empty"]) or not items:
         return None
-    names = piece_records.partNames([str(i.get("part_id") or "") for i in items])
-    with _inventory_lock:
-        sequence = local_state.get_bin_inventory_next_number()
-        number = inventoryNumber(settings["bin_inventory_prefix"], sequence)
-        data = buildBinInventory(
-            settings,
-            number=number,
-            label=binLabel(layer_index, section_index, bin_index),
-            items=items,
-            part_names=names,
-            date=datetime.date.today(),
-        )
-        _send(settings, data)
-        local_state.set_bin_inventory_next_number(sequence + 1)
-    return number
+    return bookBinInventory(layer_index, section_index, bin_index, items, settings)[0]

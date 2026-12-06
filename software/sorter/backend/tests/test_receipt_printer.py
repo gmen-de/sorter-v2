@@ -151,11 +151,40 @@ def test_empty_bin_stays_full_when_inventory_fails(monkeypatch):
     def fail(*a, **kw):
         raise rp.PrinterError("Printer off.")
 
-    monkeypatch.setattr(rp, "printBinInventory", fail)
+    monkeypatch.setattr(rp, "bookBinInventory", fail)
     with pytest.raises(HTTPException) as err:
         bins.clear_bin_contents(scope="bin", layer_index=0, section_index=0, bin_index=0)
     assert err.value.status_code == 502 and not cleared
 
-    monkeypatch.setattr(rp, "printBinInventory", lambda *a, **kw: "ZIP0001")
+    monkeypatch.setattr(rp, "bookBinInventory", lambda *a, **kw: ("ZIP0001", True))
     result = bins.clear_bin_contents(scope="bin", layer_index=0, section_index=0, bin_index=0)
     assert result["inventory_number"] == "ZIP0001" and "ZIP0001" in result["message"] and cleared
+
+
+def test_a_bin_still_gets_its_number_with_the_printer_off(monkeypatch, settings):
+    import local_state
+
+    counter = {"n": 20}
+    monkeypatch.setattr(local_state, "get_bin_inventory_next_number", lambda: counter["n"])
+    monkeypatch.setattr(local_state, "set_bin_inventory_next_number", lambda n: counter.update(n=n))
+    sent = []
+    monkeypatch.setattr(rp, "_send", lambda s, data: sent.append(data))
+    settings.update(enabled=False, bin_inventory_on_empty=True)
+    assert rp.bookBinInventory(2, 4, 0, ITEMS, settings) == ("ZIP0020", False)
+    assert counter["n"] == 21 and not sent
+    assert rp.bookBinInventory(2, 4, 0, [], settings) == (None, False)
+    assert counter["n"] == 21
+
+
+def test_the_emptied_bin_message_names_the_number_even_unprinted(monkeypatch):
+    from server.routers import bins
+
+    monkeypatch.setattr(bins, "_current_bin_categories", lambda: [[[[]]]])
+    monkeypatch.setattr(bins, "clear_current_session_bins", lambda **kw: {"cleared_bins": 1})
+    monkeypatch.setattr(bins, "_clear_runtime_bin_contents", lambda **kw: None)
+    monkeypatch.setattr(bins, "get_bin_contents", lambda: {"bins": [dict(layer_index=0, section_index=0, bin_index=0, items=ITEMS)]})
+    monkeypatch.setattr(rp, "getSettings", lambda: dict(rp.DEFAULT_SETTINGS, enabled=False))
+    monkeypatch.setattr(rp, "bookBinInventory", lambda *a, **kw: ("ZIP0020", False))
+    result = bins.clear_bin_contents(scope="bin", layer_index=0, section_index=0, bin_index=0)
+    assert result["inventory_number"] == "ZIP0020" and result["inventory_printed"] is False
+    assert "ZIP0020" in result["message"] and "printer is off" in result["message"]

@@ -14,6 +14,7 @@ from bin_contents import (
     get_current_bin_pieces,
     list_bin_snapshots,
     record_piece_distribution,
+    restore_last_bin_clear,
     start_new_sorting_session,
 )
 
@@ -166,6 +167,41 @@ class BinContentsTests(unittest.TestCase):
 
         clear_current_session_bins(scope="all")
         self.assertEqual(1, len(list_bin_snapshots()))
+
+
+    def test_an_emptying_can_be_taken_back_with_what_landed_since(self) -> None:
+        start_new_sorting_session(reason="test")
+
+        def piece(uuid: str, part: str, at: float) -> dict:
+            return {
+                "uuid": uuid, "destination_bin": [2, 4, 0], "distributed_at": at, "part_id": part,
+                "color_id": "15", "color_name": "White", "category_id": "c", "classification_status": "classified",
+            }
+
+        for i, part in enumerate(["3001", "3001", "3002"]):
+            record_piece_distribution(piece(f"a{i}", part, 10.0 + i))
+        clear_current_session_bins(scope="bin", layer_index=2, section_index=4, bin_index=0)
+        self.assertEqual({}, {k: v for k, v in get_current_bin_piece_counts().items() if v})
+        record_piece_distribution(piece("b0", "3001", 20.0))
+
+        with patch("studsphere_sync.onBinRestored") as booked:
+            result = restore_last_bin_clear(layer_index=2, section_index=4, bin_index=0)
+        self.assertEqual(3, result["restored_pieces"])
+        self.assertEqual(1, result["landed_since"])
+        self.assertEqual(4, get_current_bin_piece_counts()[(2, 4, 0)])
+        current_bin = get_current_bin_contents_snapshot()["bins"][0]
+        self.assertEqual({"3001": 3, "3002": 1}, {i["part_id"]: i["count"] for i in current_bin["items"]})
+        self.assertEqual(2, current_bin["unique_item_count"])
+        self.assertEqual(4, sum(i["count"] for i in booked.call_args.args[1]))
+        # The emptying left the snapshot, and it can't be taken back twice.
+        self.assertEqual([], list_bin_snapshots())
+        with self.assertRaises(LookupError):
+            restore_last_bin_clear(layer_index=2, section_index=4, bin_index=0)
+
+    def test_an_untouched_bin_has_no_emptying_to_take_back(self) -> None:
+        start_new_sorting_session(reason="test")
+        with self.assertRaises(LookupError):
+            restore_last_bin_clear(layer_index=0, section_index=0, bin_index=0)
 
 
 if __name__ == "__main__":

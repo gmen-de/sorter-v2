@@ -654,7 +654,7 @@ def clear_bin_contents(
     if bin_index is None or bin_index < 0 or bin_index >= len(categories[layer_index][section_index]):
         raise HTTPException(status_code=400, detail="Invalid bin index.")
 
-    inventory_number = _print_bin_inventory(layer_index, section_index, bin_index)
+    inventory_number, inventory_printed = _book_bin_inventory(layer_index, section_index, bin_index)
     cleared = clear_current_session_bins(
         scope=scope,
         layer_index=layer_index,
@@ -677,20 +677,26 @@ def clear_bin_contents(
         "bin_index": bin_index,
         "cleared_bins": int(cleared.get("cleared_bins", 0)),
         "inventory_number": inventory_number,
+        "inventory_printed": inventory_printed,
         "message": f"Emptied bin {bin_index + 1} on layer {layer_index + 1} without changing its assignment."
-        + (f" Printed its inventory as {inventory_number}." if inventory_number else ""),
+        + (
+            f" Its parts are {inventory_number} now"
+            + (" (inventory printed)." if inventory_printed else " (no receipt printed: the receipt printer is off).")
+            if inventory_number
+            else ""
+        ),
     }
 
 
-def _print_bin_inventory(layer_index: int, section_index: int, bin_index: int) -> str | None:
-    """The bin's inventory on the receipt printer, before it's emptied, when
-    that's turned on. A failed print stops the emptying, so no bin's contents
-    are lost unprinted."""
+def _book_bin_inventory(layer_index: int, section_index: int, bin_index: int) -> tuple[str | None, bool]:
+    """The emptied bin's inventory number, (number, printed). The inventory
+    prints on the receipt printer when that's turned on; with it off the
+    number is still given out, so StudSphere gets the bag all the same. A
+    failed print stops the emptying, so no bin's contents are lost unprinted.
+    (None, False) for a bin with nothing in it."""
     import receipt_printer
 
     settings = receipt_printer.getSettings()
-    if not (settings["enabled"] and settings["bin_inventory_on_empty"]):
-        return None
     items: list[dict[str, Any]] = []
     for entry in get_bin_contents().get("bins") or []:
         if (entry.get("layer_index"), entry.get("section_index"), entry.get("bin_index")) == (
@@ -701,12 +707,12 @@ def _print_bin_inventory(layer_index: int, section_index: int, bin_index: int) -
             items = list(entry.get("items") or [])
             break
     try:
-        return receipt_printer.printBinInventory(layer_index, section_index, bin_index, items, settings)
+        return receipt_printer.bookBinInventory(layer_index, section_index, bin_index, items, settings)
     except receipt_printer.PrinterError as exc:
         raise HTTPException(
             status_code=502,
             detail=f"The bin wasn't emptied, because its inventory didn't print: {exc} "
-            "To empty it without printing, turn off the inventory print in Settings > Receipt printer.",
+            "To empty it without printing, turn off the receipt printer in Settings > Receipt printer.",
         ) from exc
 
 
@@ -1113,6 +1119,33 @@ def set_bins_not_in_inventory(payload: NotInInventoryModePayload) -> Dict[str, A
         bin_index=payload.bin_index,
         enabled=payload.enabled,
     )
+
+
+class RestoreBinPayload(BaseModel):
+    layer_index: int
+    section_index: int
+    bin_index: int
+
+
+@router.post("/api/bins/contents/restore")
+def restore_bin_contents(payload: RestoreBinPayload) -> Dict[str, Any]:
+    """Takes back a bin's last emptying (the Empty button): what it held goes
+    back in, and StudSphere's stock for the bin is set to it again."""
+    from bin_contents import restore_last_bin_clear
+
+    try:
+        result = restore_last_bin_clear(
+            layer_index=payload.layer_index, section_index=payload.section_index, bin_index=payload.bin_index
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        **result,
+        "message": (
+            f"Took back the emptying of bin {payload.bin_index + 1} (section {payload.section_index + 1}, "
+            f"layer {payload.layer_index + 1}): {result['restored_pieces']} pieces are in it again."
+        ),
+    }
 
 
 @router.post("/api/bins/contents/clear")

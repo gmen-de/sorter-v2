@@ -212,6 +212,28 @@ def onBinsCleared(bins: list[tuple[int, int, int]], zip_name: str | None = None)
     syncer.wake()
 
 
+def onBinRestored(bin_: tuple[int, int, int], items: list[dict[str, Any]]) -> None:
+    """An emptying taken back: the bin's stock in StudSphere is set to what the
+    sorter holds again."""
+    syncer = getStudSphereSyncer()
+    if not syncer.active:
+        return
+    stock = [
+        _withAlt(
+            {"part": str(i["part_id"]), "color": str(i["color_id"]), "qty": int(i.get("count") or 0)},
+            str(i["part_id"]),
+            str(i["color_id"]),
+        )
+        for i in items
+        if i.get("part_id") and i.get("color_id") not in (None, "")
+    ]
+    try:
+        _enqueue([{"type": "set", "bin": binName(*bin_), "items": stock}])
+    except Exception as exc:
+        log.warning("StudSphere: couldn't queue the restored bin %s: %s", binName(*bin_), exc)
+    syncer.wake()
+
+
 # --- Snapshot of the bins, for a new stream ----------------------------------
 
 
