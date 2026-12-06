@@ -188,3 +188,11 @@ def test_the_emptied_bin_message_names_the_number_even_unprinted(monkeypatch):
     result = bins.clear_bin_contents(scope="bin", layer_index=0, section_index=0, bin_index=0)
     assert result["inventory_number"] == "ZIP0020" and result["inventory_printed"] is False
     assert "ZIP0020" in result["message"] and "printer is off" in result["message"]
+
+
+def test_a_long_receipt_gets_time_to_go_down_the_wire():
+    # A 12 KB inventory takes 12.8 s at 9600 baud: more than the base limit.
+    settings = dict(rp.DEFAULT_SETTINGS, baudrate=9600)
+    assert rp.writeTimeoutS(settings, 100) > rp.WRITE_TIMEOUT_S
+    assert rp.writeTimeoutS(settings, 12333) > 12.8 + rp.WRITE_TIMEOUT_S
+    assert rp.writeTimeoutS(dict(settings, baudrate=115200), 12333) < 25

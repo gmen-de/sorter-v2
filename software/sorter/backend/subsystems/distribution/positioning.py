@@ -31,6 +31,8 @@ DISTRIBUTION_NO_BIN_AVAILABLE_INCIDENT_KIND = "distribution_no_bin_available"
 # A door still moving refuses a new command, so the doors for the next piece
 # are set only once every flap has stopped; after this long, set them anyway.
 DOORS_STOP_WAIT_S = 2.0
+# The chute counts as already standing on a bin when it is this close to it.
+SAME_BIN_TOLERANCE_DEG = 1.5
 
 
 def _incidentHandlingOff(kind: str) -> bool:
@@ -114,6 +116,8 @@ class Positioning(BaseState):
         self._phase_after_door_select: str = "moving"
         self._pending_piece = None
         self._pending_category_id: str | None = None
+        # A move held back until the piece before has fallen clear.
+        self._settle_pending: tuple | None = None
 
     def _setOccupancyState(self, state_name: str) -> None:
         if self._occupancy_state == state_name:
@@ -274,6 +278,27 @@ class Positioning(BaseState):
             self._beginBinMove(piece, category_id, address)
             return None
 
+        if self._phase == "settle_wait":
+            self._setOccupancyState("positioning.wait_settle")
+            pending = self._settle_pending
+            if pending is None:
+                self._phase = "init"
+                return None
+            if pending[0] == "bin":
+                _kind, piece, category_id, address = pending
+                if self._settleRemainingS(address) > 0.0:
+                    return None
+                self._settle_pending = None
+                self._beginBinMove(piece, category_id, address, settled=True)
+                return None
+            _kind, piece, category_id, reason, occupancy_state = pending
+            if self._settleRemainingS(None) > 0.0:
+                return None
+            self._settle_pending = None
+            return self._passthrough(
+                piece, category_id, reason=reason, occupancy_state=occupancy_state, settled=True
+            )
+
         if self._phase == "selecting_door":
             self._setOccupancyState("positioning.selecting_door")
             if not self._door_select_done.is_set():
@@ -425,6 +450,7 @@ class Positioning(BaseState):
         piece.distribution_target_selected_at = piece.distributing_at
         piece.category_id = category_id
         piece.drop_layer_index = address.layer_index
+        piece.drop_address = (address.layer_index, address.section_index, address.bin_index)
         # The exit bin is the discard: nothing that goes into it is booked to a
         # bin, so it keeps no contents and counts nothing.
         piece.destination_bin = (
@@ -476,6 +502,7 @@ class Positioning(BaseState):
         self._pending_piece = None
         self._pending_category_id = None
         self._pending_door_layer_index = None
+        self._settle_pending = None
         self.shared.set_chute_motion(False, target_bin=target_address)
 
     def _layerMaxDimensionMm(self, layer_index: int) -> Optional[float]:
@@ -776,7 +803,38 @@ class Positioning(BaseState):
             return None, None
         return resolveExitBin(raw, self.layout, self.chute, self._isLayerUsable)
 
-    def _beginBinMove(self, piece, category_id: str, address: BinAddress) -> None:
+    def _chuteIsAt(self, address: BinAddress) -> bool:
+        """The chute already stands on this bin (so aiming at it moves nothing)."""
+        try:
+            if not self.chute.homed or self.chute.positionCheckDue():
+                return False
+            target = self.chute.getAngleForBin(address)
+            if target is None:
+                return False
+            gap = abs(float(self.chute.current_angle) - float(target)) % 360.0
+            return min(gap, 360.0 - gap) <= SAME_BIN_TOLERANCE_DEG
+        except Exception:
+            return False
+
+    def _settleRemainingS(self, address: Optional[BinAddress]) -> float:
+        """How much longer the chute and the doors must stay still for the
+        piece dropped before to fall clear: 0 when nothing has to move for the
+        next one. It goes to the same bin as the last drop and the chute still
+        stands there, or it falls to the open bottom as the last one did."""
+        last = getattr(self.shared, "chute_last_drop", None)
+        if not last:
+            return 0.0
+        remaining = float(last["at"]) + float(last["settle_ms"]) / 1000.0 - time.time()
+        if remaining <= 0.0:
+            return 0.0
+        if address is None:
+            return 0.0 if last.get("address") is None else remaining
+        target = (address.layer_index, address.section_index, address.bin_index)
+        if last.get("address") == target and self._chuteIsAt(address):
+            return 0.0
+        return remaining
+
+    def _beginBinMove(self, piece, category_id: str, address: BinAddress, settled: bool = False) -> None:
         """Start routing ``piece`` toward ``address`` -- the shared tail end
         of both normal category routing and ``_passthrough``'s exit-bin
         branch. Piece-stamping (stage, category, destination_bin) stays
@@ -789,6 +847,15 @@ class Positioning(BaseState):
         serialize with the chute move the way it would if called inline —
         see the "selecting_door" phase for the safety argument.
         """
+        if not settled and self._settleRemainingS(address) > 0.0:
+            self.logger.info(
+                f"Positioning: bin layer={address.layer_index}, section={address.section_index}, "
+                f"bin={address.bin_index} needs the chute to move; waiting for the last piece to fall clear"
+            )
+            self._settle_pending = ("bin", piece, category_id, address)
+            self._phase = "settle_wait"
+            self._setOccupancyState("positioning.wait_settle")
+            return
         self.logger.info(
             f"Positioning: moving to bin at layer={address.layer_index}, section={address.section_index}, bin={address.bin_index}"
         )
@@ -823,6 +890,7 @@ class Positioning(BaseState):
         *,
         reason: str,
         occupancy_state: str,
+        settled: bool = False,
     ) -> Optional[DistributionState]:
         """Send a piece that has no real destination (no bin for its
         category, oversize, a double-feed bucket-hold, ...) to the discard. A
@@ -842,6 +910,15 @@ class Positioning(BaseState):
             self.logger.info(f"Positioning: {reason} — routing to the configured exit bin")
             self._beginBinMove(piece, category_id, exit_address)
             return None
+        if not settled and self._settleRemainingS(None) > 0.0:
+            self.logger.info(
+                f"Positioning: {reason} — the doors move for the open bottom; "
+                "waiting for the last piece to fall clear"
+            )
+            self._settle_pending = ("bottom", piece, category_id, reason, occupancy_state)
+            self._phase = "settle_wait"
+            self._setOccupancyState("positioning.wait_settle")
+            return None
         self.logger.info(f"Positioning: {reason} — passthrough to misc bottom bin")
         self._openAllDoorsForPassthrough()
         piece.stage = PieceStage.distributing
@@ -851,6 +928,7 @@ class Positioning(BaseState):
         piece.destination_bin = None
         # Falls past every layer, open or not, to the bottom.
         piece.drop_layer_index = len(getattr(self.layout, "layers", []))
+        piece.drop_address = None
         piece.updated_at = time.time()
         self._piece = piece
         self.event_queue.put(knownObjectToEvent(piece))

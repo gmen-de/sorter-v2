@@ -71,6 +71,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 FONT_B_LINE_SPACING = 42
 
 WRITE_TIMEOUT_S = 10.0
+# A long job (a bin inventory of 175 part types is 12 KB, 13 s at 9600 baud)
+# takes longer than that just to go down the wire, so the limit is this much
+# plus twice the time the job needs at the port's speed.
+WRITE_TIMEOUT_PER_JOB_FACTOR = 2.0
 STATUS_TIMEOUT_S = 0.5
 
 ESC = b"\x1b"
@@ -275,7 +279,13 @@ class Receipt:
 _lock = threading.Lock()
 
 
-def _open(settings: dict[str, Any]):
+def writeTimeoutS(settings: dict[str, Any], size: int) -> float:
+    """How long the printer gets to take a job of ``size`` bytes."""
+    bytes_per_s = max(1, int(settings["baudrate"])) / 10.0
+    return WRITE_TIMEOUT_S + WRITE_TIMEOUT_PER_JOB_FACTOR * size / bytes_per_s
+
+
+def _open(settings: dict[str, Any], write_timeout: float = WRITE_TIMEOUT_S):
     import serial
 
     if not settings["port"]:
@@ -293,7 +303,7 @@ def _open(settings: dict[str, Any]):
             xonxoff=flow == "xonxoff",
             rtscts=flow == "rtscts",
             timeout=STATUS_TIMEOUT_S,
-            write_timeout=WRITE_TIMEOUT_S,
+            write_timeout=write_timeout,
         )
     except serial.SerialException as exc:
         text = str(exc)
@@ -310,7 +320,8 @@ def _send(settings: dict[str, Any], data: bytes) -> None:
     import serial
 
     with _lock:
-        port = _open(settings)
+        timeout = writeTimeoutS(settings, len(data))
+        port = _open(settings, timeout)
         try:
             port.write(data)
             port.flush()
@@ -321,8 +332,9 @@ def _send(settings: dict[str, Any], data: bytes) -> None:
                 else "the port didn't take the data"
             )
             raise PrinterError(
-                f"The printer didn't take the job within {WRITE_TIMEOUT_S:.0f} s ({hint}). "
-                "Is it on and online, and does the cable carry the handshake lines?"
+                f"The printer didn't take the job within {timeout:.0f} s ({hint}). "
+                "Is it on and online, and does the cable carry the handshake lines? "
+                "Part of the receipt may have printed."
             ) from exc
         except serial.SerialException as exc:
             raise PrinterError(f"Writing to the printer failed: {exc}") from exc

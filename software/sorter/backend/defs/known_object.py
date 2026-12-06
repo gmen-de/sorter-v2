@@ -198,6 +198,10 @@ class KnownObject:
     # every layer to the open bottom. Picks the chute settle wait
     # (subsystems/distribution/settle_config.py). None: not known.
     drop_layer_index: Optional[int] = None
+    # The bin (layer, section, bin) the chute was aimed at for this piece; None
+    # for the open bottom. Positioning compares it with the next piece's bin to
+    # tell whether the chute or a door has to move at all.
+    drop_address: Optional[Tuple[int, int, int]] = None
     destination_bin: Optional[Tuple[int, int, int]] = None
     thumbnail: Optional[str] = None
     latest_captured_crop: Optional[str] = None
