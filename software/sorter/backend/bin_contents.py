@@ -694,20 +694,21 @@ def restore_last_bin_clear(*, layer_index: int, section_index: int, bin_index: i
     """Takes back the last emptying of a bin: what it held goes back in, added
     to anything that has landed in it since, and the emptying's entry leaves
     the snapshot it was written to. Raises LookupError when there is nothing
-    to take back (the bin was never emptied in this session, or it was
-    already restored)."""
+    to take back (the bin was never emptied, or it was already restored).
+    The emptying may have been written in an earlier sorting session (a new one
+    starts when a profile is activated); the contents go back into the current
+    session, which is started when there is none yet."""
     where = "session_id = ? AND layer_index = ? AND section_index = ? AND bin_index = ?"
     with _bin_state_write_lock, _connection() as conn:
-        session_id = _get_meta(conn, _META_KEY_ACTIVE_SORTING_SESSION_ID)
-        if not session_id:
-            raise LookupError("There is no active sorting session.")
-        key = (session_id, layer_index, section_index, bin_index)
         flush = conn.execute(
-            f"SELECT * FROM bin_snapshot_layers WHERE {where} ORDER BY flushed_at DESC, id DESC LIMIT 1",
-            key,
+            "SELECT * FROM bin_snapshot_layers WHERE layer_index = ? AND section_index = ? AND bin_index = ? "
+            "ORDER BY flushed_at DESC, id DESC LIMIT 1",
+            (layer_index, section_index, bin_index),
         ).fetchone()
         if flush is None:
             raise LookupError("This bin has no emptying to take back.")
+        session_id = str(_ensure_active_sorting_session_conn(conn, force_new=False, reason="bin_restored")["id"])
+        key = (session_id, layer_index, section_index, bin_index)
         flushed_items = conn.execute(
             f"SELECT {_ITEM_COLUMNS} FROM bin_snapshot_items WHERE snapshot_layer_id = ?",
             (flush["id"],),
@@ -743,7 +744,12 @@ def restore_last_bin_clear(*, layer_index: int, section_index: int, bin_index: i
         unique = int(conn.execute(f"SELECT COUNT(*) AS n FROM bin_item_aggregates WHERE {where}", key).fetchone()["n"])
         # A bin nothing landed in since is back in the epoch it was emptied
         # from, so its recent pieces show again.
-        epoch = int(flush["bin_epoch"]) if landed_since == 0 and int(flush["bin_epoch"]) <= current_epoch else current_epoch
+        same_session = flush["session_id"] == session_id
+        epoch = (
+            int(flush["bin_epoch"])
+            if same_session and landed_since == 0 and int(flush["bin_epoch"]) <= current_epoch
+            else current_epoch
+        )
         last_seen = max(
             (float(v) for v in (state["last_distributed_at"], *(i["last_distributed_at"] for i in flushed_items)) if v is not None),
             default=None,

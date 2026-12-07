@@ -198,6 +198,30 @@ class BinContentsTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             restore_last_bin_clear(layer_index=2, section_index=4, bin_index=0)
 
+    def test_an_emptying_from_an_earlier_session_can_be_taken_back(self) -> None:
+        import bin_contents
+
+        first = start_new_sorting_session(reason="test")
+        for i in range(3):
+            record_piece_distribution(
+                {"uuid": f"x{i}", "destination_bin": [1, 2, 0], "distributed_at": 5.0 + i, "part_id": "3001",
+                 "color_id": "15", "color_name": "White", "category_id": "c", "classification_status": "classified"}
+            )
+        clear_current_session_bins(scope="all")
+        # The session ends (a profile was activated) and no piece has started a new one yet.
+        with bin_contents._bin_state_write_lock, bin_contents._connection() as conn:
+            bin_contents._close_active_sorting_session_conn(conn, reason="profile_activated")
+            conn.commit()
+        self.assertIsNone(get_active_sorting_session())
+
+        with patch("studsphere_sync.onBinRestored"):
+            result = restore_last_bin_clear(layer_index=1, section_index=2, bin_index=0)
+        self.assertEqual(3, result["restored_pieces"])
+        now = get_active_sorting_session()
+        self.assertIsNotNone(now)
+        self.assertNotEqual(first["id"], now["id"])
+        self.assertEqual(3, get_current_bin_piece_counts()[(1, 2, 0)])
+
     def test_an_untouched_bin_has_no_emptying_to_take_back(self) -> None:
         start_new_sorting_session(reason="test")
         with self.assertRaises(LookupError):
