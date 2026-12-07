@@ -8,7 +8,12 @@ from states.base_state import BaseState
 from subsystems.shared_variables import SharedVariables
 from .states import DistributionState
 from .chute import Chute, BinAddress
-from irl.bin_layout import DistributionLayout, Bin, extractCategories
+from .exit_bin import (
+    EXIT_BIN_UNAVAILABLE_INCIDENT_KIND,
+    raiseExitBinIncident,
+    resolveExitBin,
+)
+from irl.bin_layout import DistributionLayout, Bin, extractCategories, partPatternMatches
 from irl.config import IRLInterface
 from global_config import GlobalConfig
 from sorting_profile import SortingProfile, MISC_CATEGORY
@@ -26,6 +31,8 @@ DISTRIBUTION_NO_BIN_AVAILABLE_INCIDENT_KIND = "distribution_no_bin_available"
 # A door still moving refuses a new command, so the doors for the next piece
 # are set only once every flap has stopped; after this long, set them anyway.
 DOORS_STOP_WAIT_S = 2.0
+# The chute counts as already standing on a bin when it is this close to it.
+SAME_BIN_TOLERANCE_DEG = 1.5
 
 
 def _incidentHandlingOff(kind: str) -> bool:
@@ -109,6 +116,8 @@ class Positioning(BaseState):
         self._phase_after_door_select: str = "moving"
         self._pending_piece = None
         self._pending_category_id: str | None = None
+        # A move held back until the piece before has fallen clear.
+        self._settle_pending: tuple | None = None
 
     def _setOccupancyState(self, state_name: str) -> None:
         if self._occupancy_state == state_name:
@@ -215,6 +224,8 @@ class Positioning(BaseState):
                 )
 
             address = self._trainingBinAddress()
+            if address is None and piece.part_id is not None:
+                address = self._manualPartBinAddress(piece.part_id)
             if address is None:
                 address, _ = self._findOrAssignBinForCategory(
                     category_id, not_in_inventory=route_not_in_inventory
@@ -266,6 +277,27 @@ class Positioning(BaseState):
 
             self._beginBinMove(piece, category_id, address)
             return None
+
+        if self._phase == "settle_wait":
+            self._setOccupancyState("positioning.wait_settle")
+            pending = self._settle_pending
+            if pending is None:
+                self._phase = "init"
+                return None
+            if pending[0] == "bin":
+                _kind, piece, category_id, address = pending
+                if self._settleRemainingS(address) > 0.0:
+                    return None
+                self._settle_pending = None
+                self._beginBinMove(piece, category_id, address, settled=True)
+                return None
+            _kind, piece, category_id, reason, occupancy_state = pending
+            if self._settleRemainingS(None) > 0.0:
+                return None
+            self._settle_pending = None
+            return self._passthrough(
+                piece, category_id, reason=reason, occupancy_state=occupancy_state, settled=True
+            )
 
         if self._phase == "selecting_door":
             self._setOccupancyState("positioning.selecting_door")
@@ -324,6 +356,9 @@ class Positioning(BaseState):
             servo_stopped = self._isDoorServoStopped()
             if not chute_stopped or not servo_stopped:
                 return None
+            verify = getattr(self.chute, "verifyArrival", None)
+            if verify is not None:
+                verify()
             self.shared.set_chute_motion(False, target_bin=self._target_address)
             if self._piece is not None and self._piece.distribution_positioned_at is None:
                 self._piece.distribution_positioned_at = time.time()
@@ -414,12 +449,28 @@ class Positioning(BaseState):
         piece.distributing_at = time.time()
         piece.distribution_target_selected_at = piece.distributing_at
         piece.category_id = category_id
-        piece.destination_bin = (address.layer_index, address.section_index, address.bin_index)
+        piece.drop_layer_index = address.layer_index
+        piece.drop_address = (address.layer_index, address.section_index, address.bin_index)
+        # The exit bin is the discard: nothing that goes into it is booked to a
+        # bin, so it keeps no contents and counts nothing.
+        piece.destination_bin = (
+            None
+            if self._isExitBin(address)
+            else (address.layer_index, address.section_index, address.bin_index)
+        )
         piece.updated_at = time.time()
         self._piece = piece
         self.event_queue.put(knownObjectToEvent(piece))
         if not self.gc.disable_servos:
             self._door_servo_index = self._pending_door_layer_index
+
+    def _isExitBin(self, address: BinAddress) -> bool:
+        raw = _configuredExitBin()
+        return raw is not None and (raw["layer_index"], raw["section_index"], raw["bin_index"]) == (
+            address.layer_index,
+            address.section_index,
+            address.bin_index,
+        )
 
     def _startChuteMove(self) -> None:
         assert self._target_address is not None
@@ -451,6 +502,7 @@ class Positioning(BaseState):
         self._pending_piece = None
         self._pending_category_id = None
         self._pending_door_layer_index = None
+        self._settle_pending = None
         self.shared.set_chute_motion(False, target_bin=target_address)
 
     def _layerMaxDimensionMm(self, layer_index: int) -> Optional[float]:
@@ -742,34 +794,47 @@ class Positioning(BaseState):
         except Exception:
             pass
 
-    def _exitBinAddress(self) -> Optional[BinAddress]:
-        """The operator-configured EXIT bin (bin_layout_store.get_exit_bin()),
-        or None if none is configured or the configured one is no longer
-        usable (layer/section deleted or disabled, servo offline, chute
-        angle unreachable). Callers fall back to the open-bottom passthrough
-        in that case, same as before this existed."""
+    def _exitBin(self) -> tuple[Optional[BinAddress], Optional[str]]:
+        """The operator-configured EXIT bin and, when it cannot be used, why.
+        (None, None) when none is configured: the discard is then the chute's
+        open bottom."""
         raw = _configuredExitBin()
         if raw is None:
-            return None
-        layer_index = raw["layer_index"]
-        section_index = raw["section_index"]
-        bin_index = raw["bin_index"]
-        if layer_index >= len(self.layout.layers):
-            return None
-        layer = self.layout.layers[layer_index]
-        if not getattr(layer, "enabled", True) or not self._isLayerUsable(layer_index):
-            return None
-        if section_index >= len(layer.sections):
-            return None
-        section = layer.sections[section_index]
-        if not getattr(section, "enabled", True) or bin_index >= len(section.bins):
-            return None
-        address = BinAddress(layer_index, section_index, bin_index)
-        if not self.chute.isBinReachable(address):
-            return None
-        return address
+            return None, None
+        return resolveExitBin(raw, self.layout, self.chute, self._isLayerUsable)
 
-    def _beginBinMove(self, piece, category_id: str, address: BinAddress) -> None:
+    def _chuteIsAt(self, address: BinAddress) -> bool:
+        """The chute already stands on this bin (so aiming at it moves nothing)."""
+        try:
+            if not self.chute.homed or self.chute.positionCheckDue():
+                return False
+            target = self.chute.getAngleForBin(address)
+            if target is None:
+                return False
+            gap = abs(float(self.chute.current_angle) - float(target)) % 360.0
+            return min(gap, 360.0 - gap) <= SAME_BIN_TOLERANCE_DEG
+        except Exception:
+            return False
+
+    def _settleRemainingS(self, address: Optional[BinAddress]) -> float:
+        """How much longer the chute and the doors must stay still for the
+        piece dropped before to fall clear: 0 when nothing has to move for the
+        next one. It goes to the same bin as the last drop and the chute still
+        stands there, or it falls to the open bottom as the last one did."""
+        last = getattr(self.shared, "chute_last_drop", None)
+        if not last:
+            return 0.0
+        remaining = float(last["at"]) + float(last["settle_ms"]) / 1000.0 - time.time()
+        if remaining <= 0.0:
+            return 0.0
+        if address is None:
+            return 0.0 if last.get("address") is None else remaining
+        target = (address.layer_index, address.section_index, address.bin_index)
+        if last.get("address") == target and self._chuteIsAt(address):
+            return 0.0
+        return remaining
+
+    def _beginBinMove(self, piece, category_id: str, address: BinAddress, settled: bool = False) -> None:
         """Start routing ``piece`` toward ``address`` -- the shared tail end
         of both normal category routing and ``_passthrough``'s exit-bin
         branch. Piece-stamping (stage, category, destination_bin) stays
@@ -782,6 +847,15 @@ class Positioning(BaseState):
         serialize with the chute move the way it would if called inline —
         see the "selecting_door" phase for the safety argument.
         """
+        if not settled and self._settleRemainingS(address) > 0.0:
+            self.logger.info(
+                f"Positioning: bin layer={address.layer_index}, section={address.section_index}, "
+                f"bin={address.bin_index} needs the chute to move; waiting for the last piece to fall clear"
+            )
+            self._settle_pending = ("bin", piece, category_id, address)
+            self._phase = "settle_wait"
+            self._setOccupancyState("positioning.wait_settle")
+            return
         self.logger.info(
             f"Positioning: moving to bin at layer={address.layer_index}, section={address.section_index}, bin={address.bin_index}"
         )
@@ -816,20 +890,34 @@ class Positioning(BaseState):
         *,
         reason: str,
         occupancy_state: str,
+        settled: bool = False,
     ) -> Optional[DistributionState]:
-        """Route a piece that has no real destination (no bin for its
-        category, oversize, a double-feed bucket-hold, ...). If the operator
-        has configured an EXIT bin, route there like any other bin — some
-        machines (e.g. with a slip ring through the center of the chute,
-        powering its free rotation) have no open bottom tray left for the
-        historical center-of-chute passthrough to fall through. Otherwise
-        fall back to that passthrough: open every usable door so the piece
-        falls straight to the bottom tray.
+        """Send a piece that has no real destination (no bin for its
+        category, oversize, a double-feed bucket-hold, ...) to the discard. A
+        configured EXIT bin is the discard: the piece is routed there like to
+        any other bin, and while that bin cannot be used the piece waits —
+        some machines have no open bottom left to fall through. Without one,
+        open every usable door so the piece falls to the bottom tray.
         """
-        exit_address = self._exitBinAddress()
+        exit_address, problem = self._exitBin()
+        if problem is not None:
+            self.logger.warning(f"Positioning: {reason} — the exit bin cannot be used: {problem}")
+            raiseExitBinIncident(self.gc, problem)
+            self._setOccupancyState("positioning.exit_bin_unavailable")
+            return DistributionState.IDLE
+        self._clearDistributionIncident(EXIT_BIN_UNAVAILABLE_INCIDENT_KIND)
         if exit_address is not None:
             self.logger.info(f"Positioning: {reason} — routing to the configured exit bin")
             self._beginBinMove(piece, category_id, exit_address)
+            return None
+        if not settled and self._settleRemainingS(None) > 0.0:
+            self.logger.info(
+                f"Positioning: {reason} — the doors move for the open bottom; "
+                "waiting for the last piece to fall clear"
+            )
+            self._settle_pending = ("bottom", piece, category_id, reason, occupancy_state)
+            self._phase = "settle_wait"
+            self._setOccupancyState("positioning.wait_settle")
             return None
         self.logger.info(f"Positioning: {reason} — passthrough to misc bottom bin")
         self._openAllDoorsForPassthrough()
@@ -838,6 +926,9 @@ class Positioning(BaseState):
         piece.distribution_target_selected_at = piece.distributing_at
         piece.category_id = category_id
         piece.destination_bin = None
+        # Falls past every layer, open or not, to the bottom.
+        piece.drop_layer_index = len(getattr(self.layout, "layers", []))
+        piece.drop_address = None
         piece.updated_at = time.time()
         self._piece = piece
         self.event_queue.put(knownObjectToEvent(piece))
@@ -882,6 +973,16 @@ class Positioning(BaseState):
 
         target_servo = self.irl.servos[target_layer_index]
 
+        # The BLE servo board does the whole door setting itself: one command
+        # closes the target and opens every other gate, the servos moving
+        # together, and it answers once all of them are in place. Gates it
+        # cannot reach that way (another backend, an inverted servo) go through
+        # the per-servo path below.
+        on_board = self._selectDoorOnBoard(target_layer_index, target_servo)
+        if on_board is False:
+            return False
+        handled = on_board if on_board is not None else set()
+
         # Never trust shadow state: re-issue the full door configuration
         # before every dispense. Open every other usable layer (park), then
         # command the target closed — even if we stayed on the same layer
@@ -891,7 +992,7 @@ class Positioning(BaseState):
         # noticing until a piece lands in the wrong bin.
         opened_layers: list[int] = []
         for i, servo in enumerate(self.irl.servos):
-            if i == target_layer_index or not self._isLayerUsable(i):
+            if i == target_layer_index or i in handled or not self._isLayerUsable(i):
                 continue
             try:
                 if hasattr(servo, "apply_open_speed"):
@@ -906,18 +1007,19 @@ class Positioning(BaseState):
                     f"opening parked servo failed: {exc}",
                 )
 
-        try:
-            if hasattr(target_servo, "apply_close_speed"):
-                target_servo.apply_close_speed()
-            if not target_servo.close():
-                self._markLayerUnavailable(target_layer_index, "its servo refused to close")
+        if target_layer_index not in handled:
+            try:
+                if hasattr(target_servo, "apply_close_speed"):
+                    target_servo.apply_close_speed()
+                if not target_servo.close():
+                    self._markLayerUnavailable(target_layer_index, "its servo refused to close")
+                    return False
+            except Exception as exc:
+                self._markLayerUnavailable(
+                    target_layer_index,
+                    f"closing target servo failed: {exc}",
+                )
                 return False
-        except Exception as exc:
-            self._markLayerUnavailable(
-                target_layer_index,
-                f"closing target servo failed: {exc}",
-            )
-            return False
 
         # Single line capturing the full intended door state for this dispense,
         # so a wrong-layer piece can be traced to exactly what the controller
@@ -927,6 +1029,44 @@ class Positioning(BaseState):
             f"opened parked layers {opened_layers}"
         )
         return True
+
+    def _selectDoorOnBoard(self, target_layer_index: int, target_servo) -> Optional[set[int]]:
+        """Set the doors with one SELECT to the servo board. The layers it set
+        (every layer whose servo is on that board), or None when it could not be
+        used (an older firmware, another backend, an inverted servo, a failed
+        link): the caller then sets every door one by one. False when the target
+        door did not close."""
+        select = getattr(target_servo, "select_exclusive", None)
+        if select is None:
+            return None
+        try:
+            result = select()
+        except Exception as exc:
+            self.logger.warning(f"Positioning: door select on the servo board failed ({exc}); one door at a time")
+            return None
+        if result is None:
+            return None
+        board = getattr(target_servo, "bridge", None)
+        on_board = {
+            i
+            for i, servo in enumerate(self.irl.servos)
+            if getattr(servo, "bridge", None) is board and not getattr(servo, "_invert", False)
+        }
+        if result.error:
+            self._markLayerUnavailable(target_layer_index, f"its servo board answered {result.error}")
+            return False
+        for i in on_board:
+            if getattr(self.irl.servos[i], "channel", None) not in result.blocked:
+                continue
+            if i == target_layer_index:
+                self._markLayerUnavailable(i, "its servo did not reach closed")
+                return False
+            self._markLayerUnavailable(i, "its parked servo did not reach open")
+        self.logger.info(
+            f"Door config: closed layer-{target_layer_index} (target), all others opened "
+            f"(one command to the servo board)"
+        )
+        return on_board
 
     def _trainingBinAddress(self) -> Optional[BinAddress]:
         # Training mode can hold every piece to one bin (training_runs), the
@@ -958,6 +1098,27 @@ class Positioning(BaseState):
             return None
         return address
 
+    def _manualPartBinAddress(self, part_id: str) -> Optional[BinAddress]:
+        """A bin an operator pinned this part to by hand (see bins.py's
+        "Add a part"), checked before the sorting profile's own category
+        routing. None without a usable, reachable match."""
+        for layer_idx, layer in enumerate(self.layout.layers):
+            if not getattr(layer, "enabled", True) or not self._isLayerUsable(layer_idx):
+                continue
+            for section_idx, section in enumerate(getattr(layer, "sections", None) or ()):
+                if not getattr(section, "enabled", True):
+                    continue
+                for bin_idx, b in enumerate(getattr(section, "bins", None) or ()):
+                    part_patterns = getattr(b, "part_patterns", None)
+                    if not part_patterns:
+                        continue
+                    if not any(partPatternMatches(part_id, pattern) for pattern in part_patterns):
+                        continue
+                    address = BinAddress(layer_idx, section_idx, bin_idx)
+                    if self.chute.isBinReachable(address):
+                        return address
+        return None
+
     def _findOrAssignBinForCategory(
         self, category_id: str, not_in_inventory: bool = False
     ) -> tuple[Optional[BinAddress], bool]:
@@ -982,6 +1143,14 @@ class Positioning(BaseState):
         # (tie-break: fewest pieces) spreads new categories evenly.
         best_combine: Optional[tuple[int, int, BinAddress, "Bin"]] = None
         has_usable_layers = False
+        # The exit bin is kept free: a new category is never assigned to it, so
+        # what lands there is only what has no bin of its own.
+        exit_cfg = _configuredExitBin()
+        exit_key = (
+            (exit_cfg["layer_index"], exit_cfg["section_index"], exit_cfg["bin_index"])
+            if exit_cfg
+            else None
+        )
 
         # Debug trace — categorizes every bin we looked at and why it was
         # skipped. Dumped below when the whole search comes back empty.
@@ -1027,6 +1196,8 @@ class Positioning(BaseState):
                         bins_with_cats += 1
                     if is_full:
                         full_bins += 1
+                    if (layer_idx, section_idx, bin_idx) == exit_key:
+                        continue
                     if not b.category_ids and first_unassigned is None:
                         first_unassigned = (address, b)
                     if (

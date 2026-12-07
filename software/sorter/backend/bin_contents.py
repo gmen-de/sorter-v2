@@ -479,6 +479,9 @@ def record_piece_distribution(piece: dict[str, Any]) -> None:
         )
         conn.commit()
         _refresh_bin_piece_counts(conn)
+        # Still inside the write lock, so StudSphere sees adds and clears in
+        # the order they happened here.
+        _notify_studsphere_piece(piece, layer_index, section_index, bin_index)
 
 
 def get_distributed_part_keys_since(since_ts: float) -> list[tuple[str | None, str | None]]:
@@ -569,7 +572,10 @@ def clear_current_session_bins(
     section_index: int | None = None,
     bin_index: int | None = None,
     bin_categories: Any | None = None,
+    zip_name: str | None = None,
 ) -> dict[str, Any]:
+    """zip_name: the inventory receipt that printed for a single emptied bin,
+    so StudSphere moves its parts into that bag (see studsphere_sync.py)."""
     with _bin_state_write_lock, _connection() as conn:
         active_session_id = _get_meta(conn, _META_KEY_ACTIVE_SORTING_SESSION_ID)
         if not active_session_id:
@@ -612,6 +618,7 @@ def clear_current_session_bins(
             ).fetchall()
 
         cleared_bins = 0
+        emptied: list[tuple[int, int, int]] = []
         now = time.time()
         snapshot_id: str | None = None
         for row in rows:
@@ -621,6 +628,7 @@ def clear_current_session_bins(
             current_epoch = int(row["bin_epoch"])
             if int(row["piece_count"] or 0) > 0:
                 cleared_bins += 1
+                emptied.append((li, si, bi))
                 if snapshot_id is None:
                     snapshot_id = _get_or_create_open_bin_snapshot_conn(conn, now)
                 _flush_bin_layer_to_snapshot_conn(
@@ -678,7 +686,139 @@ def clear_current_session_bins(
         )
         conn.commit()
         _refresh_bin_piece_counts(conn)
+        _notify_studsphere_cleared(emptied, zip_name if scope == "bin" else None)
         return {"ok": True, "cleared_bins": cleared_bins, "snapshot_id": closed_snapshot_id}
+
+
+def restore_last_bin_clear(*, layer_index: int, section_index: int, bin_index: int) -> dict[str, Any]:
+    """Takes back the last emptying of a bin: what it held goes back in, added
+    to anything that has landed in it since, and the emptying's entry leaves
+    the snapshot it was written to. Raises LookupError when there is nothing
+    to take back (the bin was never emptied, or it was already restored).
+    The emptying may have been written in an earlier sorting session (a new one
+    starts when a profile is activated); the contents go back into the current
+    session, which is started when there is none yet."""
+    where = "session_id = ? AND layer_index = ? AND section_index = ? AND bin_index = ?"
+    with _bin_state_write_lock, _connection() as conn:
+        flush = conn.execute(
+            "SELECT * FROM bin_snapshot_layers WHERE layer_index = ? AND section_index = ? AND bin_index = ? "
+            "ORDER BY flushed_at DESC, id DESC LIMIT 1",
+            (layer_index, section_index, bin_index),
+        ).fetchone()
+        if flush is None:
+            raise LookupError("This bin has no emptying to take back.")
+        session_id = str(_ensure_active_sorting_session_conn(conn, force_new=False, reason="bin_restored")["id"])
+        key = (session_id, layer_index, section_index, bin_index)
+        flushed_items = conn.execute(
+            f"SELECT {_ITEM_COLUMNS} FROM bin_snapshot_items WHERE snapshot_layer_id = ?",
+            (flush["id"],),
+        ).fetchall()
+        current_epoch = _ensure_bin_state_row_conn(
+            conn, session_id=session_id, layer_index=layer_index, section_index=section_index, bin_index=bin_index
+        )
+        state = conn.execute(
+            f"SELECT piece_count, last_distributed_at FROM bin_state_current WHERE {where}", key
+        ).fetchone()
+        landed_since = int(state["piece_count"] or 0)
+        for item in flushed_items:
+            conn.execute(
+                "INSERT INTO bin_item_aggregates(session_id, layer_index, section_index, bin_index, item_key, part_id, color_id, color_name, category_id, classification_status, count, last_distributed_at, brickognize_preview_url) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(session_id, layer_index, section_index, bin_index, item_key) DO UPDATE SET "
+                "count = bin_item_aggregates.count + excluded.count, "
+                "last_distributed_at = CASE WHEN excluded.last_distributed_at > bin_item_aggregates.last_distributed_at OR bin_item_aggregates.last_distributed_at IS NULL THEN excluded.last_distributed_at ELSE bin_item_aggregates.last_distributed_at END, "
+                "brickognize_preview_url = COALESCE(bin_item_aggregates.brickognize_preview_url, excluded.brickognize_preview_url)",
+                (
+                    *key,
+                    item["item_key"],
+                    item["part_id"],
+                    item["color_id"],
+                    item["color_name"],
+                    item["category_id"],
+                    item["classification_status"],
+                    item["count"],
+                    item["last_distributed_at"],
+                    item["brickognize_preview_url"],
+                ),
+            )
+        unique = int(conn.execute(f"SELECT COUNT(*) AS n FROM bin_item_aggregates WHERE {where}", key).fetchone()["n"])
+        # A bin nothing landed in since is back in the epoch it was emptied
+        # from, so its recent pieces show again.
+        same_session = flush["session_id"] == session_id
+        epoch = (
+            int(flush["bin_epoch"])
+            if same_session and landed_since == 0 and int(flush["bin_epoch"]) <= current_epoch
+            else current_epoch
+        )
+        last_seen = max(
+            (float(v) for v in (state["last_distributed_at"], *(i["last_distributed_at"] for i in flushed_items)) if v is not None),
+            default=None,
+        )
+        now = time.time()
+        conn.execute(
+            f"UPDATE bin_state_current SET bin_epoch = ?, piece_count = piece_count + ?, unique_item_count = ?, last_distributed_at = ?, updated_at = ? WHERE {where}",
+            (epoch, int(flush["piece_count"]), unique, last_seen, now, *key),
+        )
+        conn.execute("DELETE FROM bin_snapshot_items WHERE snapshot_layer_id = ?", (flush["id"],))
+        conn.execute("DELETE FROM bin_snapshot_layers WHERE id = ?", (flush["id"],))
+        left = conn.execute(
+            "SELECT 1 FROM bin_snapshot_layers WHERE snapshot_id = ? LIMIT 1", (flush["snapshot_id"],)
+        ).fetchone()
+        if left is None and _get_meta(conn, _META_KEY_OPEN_BIN_SNAPSHOT_ID) == flush["snapshot_id"]:
+            conn.execute("DELETE FROM bin_snapshots WHERE id = ? AND status = 'open'", (flush["snapshot_id"],))
+            conn.execute("DELETE FROM metadata WHERE key = ?", (_META_KEY_OPEN_BIN_SNAPSHOT_ID,))
+        conn.execute(
+            "INSERT INTO bin_events(session_id, event_type, created_at, layer_index, section_index, bin_index, bin_epoch, details_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                "bin_restored",
+                now,
+                layer_index,
+                section_index,
+                bin_index,
+                epoch,
+                json.dumps({"restored_pieces": int(flush["piece_count"]), "landed_since": landed_since}, sort_keys=True),
+            ),
+        )
+        conn.commit()
+        _refresh_bin_piece_counts(conn)
+        items = [
+            dict(i)
+            for i in conn.execute(
+                f"SELECT part_id, color_id, count FROM bin_item_aggregates WHERE {where}", key
+            ).fetchall()
+        ]
+        try:
+            import studsphere_sync
+
+            studsphere_sync.onBinRestored((layer_index, section_index, bin_index), items)
+        except Exception as exc:
+            db.report_failure("studsphere_restored", exc)
+        return {
+            "ok": True,
+            "restored_pieces": int(flush["piece_count"]),
+            "restored_items": len(flushed_items),
+            "landed_since": landed_since,
+            "piece_count": int(flush["piece_count"]) + landed_since,
+        }
+
+
+def _notify_studsphere_piece(piece: dict[str, Any], layer_index: int, section_index: int, bin_index: int) -> None:
+    try:
+        import studsphere_sync
+
+        studsphere_sync.onPieceDistributed(piece, layer_index, section_index, bin_index)
+    except Exception as exc:
+        db.report_failure("studsphere_piece", exc)
+
+
+def _notify_studsphere_cleared(bins: list[tuple[int, int, int]], zip_name: str | None) -> None:
+    try:
+        import studsphere_sync
+
+        studsphere_sync.onBinsCleared(bins, zip_name)
+    except Exception as exc:
+        db.report_failure("studsphere_cleared", exc)
 
 
 def get_current_bin_piece_counts() -> dict[tuple[int, int, int], int]:

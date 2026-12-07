@@ -31,7 +31,7 @@ _QUEUE_MAX_ITEMS = 512
 _RETENTION_SWEEP_INTERVAL_S = 60.0
 # Retention: over the cap, oldest files are deleted first, already-synced
 # files before unsynced ones. The cap bounds disk even with hive sync absent.
-_MAX_TOTAL_BYTES = 500 * 1024 * 1024
+_MAX_TOTAL_BYTES = 100 * 1024 * 1024 * 1024
 
 # Per-uuid count of images already enqueued, so each append-only
 # recognition_image_set entry is persisted exactly once across the repeated

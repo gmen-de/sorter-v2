@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from subsystems.classification_channel.five_sector_platter import C4FiveSectorPlatter
+from subsystems.distribution.exit_bin import aimAtExitBin, configuredExitBin, raiseExitBinIncident
 
 from .constants import C4_TRAVEL_SIGN, LOG_TAG
 
@@ -22,6 +23,8 @@ class ChannelClearResult:
     occupied_at_start: bool
     output_deg_moved: float
     reason: str
+    # The exit bin the swept pieces fell into; None for the bucket.
+    caught_in: Optional[tuple[int, int, int]] = None
 
 
 def _carouselStepper(irl: Any) -> Any:
@@ -55,6 +58,23 @@ def channelOccupied(gc: Any) -> Optional[bool]:
         except Exception:
             pass
     return None
+
+
+def _exitBinCatch(gc: Any, irl: Any, label: str) -> tuple[Optional[tuple[int, int, int]], Optional[str]]:
+    """Where a sweep's pieces will fall: the exit bin made ready to catch them,
+    or with none configured every door open to the bucket. The second value is
+    why the exit bin cannot catch; nothing may be swept then."""
+    raw = configuredExitBin()
+    if raw is None:
+        openAllLayerDoors(gc, irl, label)
+        return None, None
+    address, problem = aimAtExitBin(gc, irl, raw)
+    if address is None:
+        gc.logger.warning(f"{label} channel clear: not sweeping, the exit bin cannot be used: {problem}")
+        raiseExitBinIncident(gc, problem or "unknown reason")
+        return None, problem
+    gc.logger.info(f"{label} channel clear: sweep goes to the exit bin")
+    return (address.layer_index, address.section_index, address.bin_index), None
 
 
 def openAllLayerDoors(gc: Any, irl: Any, label: str = LOG_TAG, settle_timeout_s: float = 2.0) -> None:
@@ -158,7 +178,9 @@ def clearChannelByAdvancing(
         C4_TRAVEL_SIGN * abs(step_output_deg)
     )
 
-    openAllLayerDoors(gc, irl, label)
+    caught_in, problem = _exitBinCatch(gc, irl, label)
+    if problem is not None:
+        return ChannelClearResult(False, bool(occupied), 0.0, "exit_bin_unavailable")
 
     if occupied is None:
         gc.logger.info(
@@ -175,19 +197,19 @@ def clearChannelByAdvancing(
     while moved_output_deg < abs(max_output_deg):
         if not _advanceOneStep(stepper, step_microsteps, int(speed_usteps_per_s)):
             gc.logger.warning(f"{label} channel clear: advance move not acknowledged — aborting")
-            return ChannelClearResult(False, True, moved_output_deg, "move_failed")
+            return ChannelClearResult(False, True, moved_output_deg, "move_failed", caught_in)
         moved_output_deg += abs(step_output_deg)
         occupied = channelOccupied(gc)
         if occupied is False:
             gc.logger.info(
                 f"{label} channel clear: channel empty after advancing {moved_output_deg:.0f}°"
             )
-            return ChannelClearResult(True, True, moved_output_deg, "cleared")
+            return ChannelClearResult(True, True, moved_output_deg, "cleared", caught_in)
 
     cleared = channelOccupied(gc) is False
     gc.logger.info(
         f"{label} channel clear: advanced full budget {moved_output_deg:.0f}° (cleared={cleared})"
     )
     return ChannelClearResult(
-        cleared, True, moved_output_deg, "cleared" if cleared else "budget_exhausted"
+        cleared, True, moved_output_deg, "cleared" if cleared else "budget_exhausted", caught_in
     )

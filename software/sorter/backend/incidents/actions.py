@@ -18,8 +18,11 @@ def _done(gc: Any, incident: dict[str, Any]) -> None:
 
 def _stopRecovery(gc: Any, incident: dict[str, Any]) -> None:
     import recovery
+    from subsystems.distribution import chute_stall_recovery
 
-    if not recovery.stop(gc):
+    stopped = recovery.stop(gc)
+    stopped = chute_stall_recovery.stop() or stopped
+    if not stopped:
         raise RuntimeError("Nothing is being tried for it.")
 
 

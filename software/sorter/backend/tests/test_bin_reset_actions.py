@@ -21,6 +21,7 @@ class BinResetActionTests(unittest.TestCase):
                 return_value={"ok": True, "cleared_bins": 1},
             ) as clear_mock,
             patch.object(bins.shared_state, "gc_ref", gc_ref),
+            patch("server.routers.bins._book_bin_inventory", return_value=(None, False)),
         ):
             result = bins.clear_bin_contents(
                 scope="bin",
@@ -36,6 +37,7 @@ class BinResetActionTests(unittest.TestCase):
             section_index=0,
             bin_index=0,
             bin_categories=categories,
+            zip_name=None,
         )
         runtime_stats.clearBinContents.assert_called_once_with(
             scope="bin",
@@ -59,6 +61,7 @@ class BinResetActionTests(unittest.TestCase):
                 return_value={"ok": True, "cleared_bins": 2},
             ) as clear_mock,
             patch.object(bins.shared_state, "gc_ref", gc_ref),
+            patch("server.routers.bins._book_bin_inventory", return_value=(None, False)),
         ):
             result = bins.clear_bin_category_assignments(scope="layer", layer_index=0)
 
@@ -93,6 +96,7 @@ class BinResetActionTests(unittest.TestCase):
                 return_value={"ok": True, "cleared_bins": 0},
             ) as clear_mock,
             patch.object(bins.shared_state, "gc_ref", gc_ref),
+            patch("server.routers.bins._book_bin_inventory", return_value=(None, False)),
         ):
             result = bins.clear_bin_contents(
                 scope="bin",
@@ -107,6 +111,7 @@ class BinResetActionTests(unittest.TestCase):
             section_index=0,
             bin_index=1,
             bin_categories=[[[[], []]]],
+            zip_name=None,
         )
         runtime_stats.clearBinContents.assert_called_once_with(
             scope="bin",
@@ -135,6 +140,7 @@ class BinResetActionTests(unittest.TestCase):
                 return_value={"ok": True, "cleared_bins": 2},
             ) as clear_mock,
             patch.object(bins.shared_state, "gc_ref", gc_ref),
+            patch("server.routers.bins._book_bin_inventory", return_value=(None, False)),
         ):
             result = bins.clear_bin_category_assignments(scope="all")
 

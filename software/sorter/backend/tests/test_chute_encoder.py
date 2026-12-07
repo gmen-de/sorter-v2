@@ -9,6 +9,9 @@ subsystems/distribution/chute.py's _homeEncoder()/_moveToAngleEncoder().
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +26,7 @@ from machine_platform.control_board import (
     BASICALLY_V1_2_DISTRIBUTION_PROFILE,
     OCTOPUS_DISTRIBUTION_PROFILE,
 )
-from subsystems.distribution.chute import GEAR_RATIO, Chute
+from subsystems.distribution.chute import GEAR_RATIO, BinAddress, Chute
 from subsystems.distribution.position_check import checkPositionEncoder
 
 
@@ -161,6 +164,86 @@ def _empty_layout() -> SimpleNamespace:
     return SimpleNamespace(layers=[])
 
 
+@pytest.fixture(autouse=True)
+def _isolated_state_db(tmp_path, monkeypatch):
+    # Homing is recorded in the local state database.
+    monkeypatch.setenv("LOCAL_STATE_DB_PATH", str(tmp_path / "state.sqlite"))
+
+
+class ChuteHomingGapCheckTests(unittest.TestCase):
+    def _chute(self, gaps: list[int]) -> Chute:
+        """A chute whose homings report these gap differences, after five at 34."""
+        from subsystems.distribution.homing_log import recordHoming
+
+        for _ in range(5):
+            recordHoming(True, 0, 34, 1, 6.0, 0)
+        encoder = _FakeChuteEncoder(stepper=_FakeStepper())
+        results = iter(gaps)
+        encoder.get_homing_result = lambda: (next(results), 1, 0)
+        chute = Chute(
+            _fake_gc(), _FakeStepper(), None, _empty_layout(), chute_encoder=encoder,
+            first_section_offset_deg=0.0, section_width_deg=0.0,
+        )
+        return chute
+
+    def test_a_homing_with_the_gap_elsewhere_is_done_again(self) -> None:
+        chute = self._chute([136, -33, 35])
+
+        self.assertTrue(chute.home())
+        self.assertEqual(3, chute.chute_encoder.start_homing_calls)
+
+    def test_it_gives_up_and_stays_unhomed(self) -> None:
+        chute = self._chute([136] * 5)
+        chute.chute_encoder.clear_homed = lambda: None
+
+        self.assertFalse(chute.home())
+        self.assertFalse(chute.homed)
+        self.assertEqual(5, chute.chute_encoder.start_homing_calls)
+
+
+class ChuteMoveLogTests(unittest.TestCase):
+    def _chute(self) -> Chute:
+        stepper = _FakeStepper()
+        stepper.stopped = True
+        chute = Chute(_fake_gc(), stepper, None, _empty_layout(), chute_encoder=_FakeChuteEncoder())
+        chute._counterUsteps = lambda: 1000
+        return chute
+
+    def test_a_move_that_stopped_short_is_logged_with_its_error(self) -> None:
+        import subsystems.distribution.chute as chute_module
+
+        chute = self._chute()
+        logged = []
+        chute._startBinMove = lambda address: setattr(chute, "_sent_target_usteps", 1042) or 100
+        with patch.object(chute_module, "recordMoveInBackground", lambda move, logger: logged.append(move)):
+            chute.moveToBin(BinAddress(0, 0, 0))
+            chute.verifyArrival()
+            chute.verifyArrival()  # checked once
+
+        self.assertEqual([-42], [move.error_usteps for move in logged])
+        self.assertFalse(logged[0].refused)
+
+    def test_a_move_the_board_refuses_is_reported_and_logged(self) -> None:
+        import subsystems.distribution.chute as chute_module
+        from hardware.bus import MCUBusError
+
+        chute = self._chute()
+        logged = []
+
+        def refuse(target_usteps: int) -> None:
+            raise MCUBusError("Error response received, payload: b'MOVE_TO_STEP_POS: chute still moving'")
+
+        chute.chute_encoder.move_to_step_pos = refuse
+        chute.getAngleForBin = lambda address: 90.0
+        chute.getBinCorrection = lambda address: 0
+        chute._setSpeed = lambda speed: None
+        chute.stepper.estimateMoveDegreesMs = lambda *args, **kwargs: 100
+        with patch.object(chute_module, "recordMoveInBackground", lambda move, logger: logged.append(move)):
+            self.assertIsNone(chute.moveToBin(BinAddress(0, 0, 0)))
+
+        self.assertEqual([True], [move.refused for move in logged])
+
+
 class BoardProfileDetectionTests(unittest.TestCase):
     def test_octopus_profile_defaults_to_encoder_sensor(self) -> None:
         self.assertEqual("encoder", OCTOPUS_DISTRIBUTION_PROFILE.chute_position_sensor)
@@ -222,12 +305,12 @@ class ChuteEncoderHomingTests(unittest.TestCase):
         # Patch the timeout low so the test doesn't actually wait 15s.
         import subsystems.distribution.chute as chute_module
 
-        original_timeout = chute_module.HOME_TIMEOUT_MS
-        chute_module.HOME_TIMEOUT_MS = 10
+        original_timeout = chute_module.ENCODER_HOME_TIMEOUT_MS
+        chute_module.ENCODER_HOME_TIMEOUT_MS = 10
         try:
             self.assertFalse(chute.home())
         finally:
-            chute_module.HOME_TIMEOUT_MS = original_timeout
+            chute_module.ENCODER_HOME_TIMEOUT_MS = original_timeout
         self.assertFalse(chute.homed)
 
     def test_home_fails_when_firmware_reports_homing_failed(self) -> None:

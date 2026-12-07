@@ -34,6 +34,12 @@ class SharedVariables:
         # chute was actually aimed for, not whatever holds the slot when READY
         # first runs.
         self.distribution_positioned_uuid: Optional[str] = None
+        # The last piece dropped into the chute: {"at": wall-clock seconds,
+        # "settle_ms": how long it needs to fall clear, "address": its bin or
+        # None for the open bottom}. Written by Sending, read by Positioning,
+        # which holds the chute and the doors still for the rest of that time
+        # only when the next piece needs one of them to move.
+        self.chute_last_drop: Optional[dict] = None
         # True while the classification channel believes an unrouted piece (a
         # multi-drop clump member whose track it lost) is still riding the
         # platter. Positioning then sends everything to the bottom bucket with

@@ -146,6 +146,54 @@ export async function deleteLocalProfile(baseUrl: string, filename: string): Pro
 	}
 }
 
+// ─── Resort: a profile from what went to the exit ─────────────────────────
+
+export type ResortShape = {
+	part_id: string;
+	part_name: string | null;
+	pieces: number;
+	variants: { part_id: string; pieces: number }[];
+};
+
+export type ResortPreview = {
+	since: string;
+	profile_name: string | null;
+	exited_pieces: number;
+	identified_pieces: number;
+	unidentified_pieces: number;
+	shape_count: number;
+	bin_count: number;
+	pieces_with_a_bin: number;
+	// Most pieces first.
+	shapes: ResortShape[];
+};
+
+export type ResortResult = ApplyProfileResponse & {
+	profile_name: string;
+	shape_count: number;
+	assigned_bins: number;
+	pieces_with_a_bin: number;
+	identified_pieces: number;
+};
+
+export async function fetchResortPreview(baseUrl: string): Promise<ResortPreview> {
+	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort/preview`);
+	return unwrap<ResortPreview>(res);
+}
+
+// `shapes`: the bare part numbers to put in the profile, most pieces first.
+export async function createResortProfile(
+	baseUrl: string,
+	shapes: string[]
+): Promise<ResortResult> {
+	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ shapes })
+	});
+	return unwrap<ResortResult>(res);
+}
+
 export async function reloadRuntimeProfile(baseUrl: string): Promise<void> {
 	const res = await fetch(`${baseUrl}/api/sorting-profiles/reload`, { method: 'POST' });
 	if (!res.ok) {

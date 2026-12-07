@@ -19,6 +19,7 @@ import local_state
 
 _STATE_KEY_BIN_LAYOUT = "bin_layout"
 _STATE_KEY_BIN_CATEGORIES = "bin_categories"
+_STATE_KEY_BIN_PART_PATTERNS = "bin_part_patterns"
 _STATE_KEY_NOT_IN_INVENTORY_BINS = "not_in_inventory_bins"
 _STATE_KEY_SERVO_CHANNEL_CALIBRATION = "servo_channel_calibration"
 _STATE_KEY_CHUTE_BIN_CORRECTIONS = "chute_bin_corrections"
@@ -61,7 +62,9 @@ def _write(key: str, value: Any | None) -> None:
         conn.commit()
 
 
-def _layout_snapshot(layers: Any, bin_categories: Any, not_in_inventory_bins: Any) -> dict[str, Any]:
+def _layout_snapshot(
+    layers: Any, bin_categories: Any, not_in_inventory_bins: Any, bin_part_patterns: Any = None
+) -> dict[str, Any]:
     return {
         "layers": [
             {
@@ -77,6 +80,7 @@ def _layout_snapshot(layers: Any, bin_categories: Any, not_in_inventory_bins: An
         ],
         "bin_categories": bin_categories,
         "not_in_inventory_bins": not_in_inventory_bins,
+        "bin_part_patterns": bin_part_patterns,
     }
 
 
@@ -163,6 +167,15 @@ def set_bin_categories(categories: list[list[list[list[str]]]]) -> None:
     _write(_STATE_KEY_BIN_CATEGORIES, categories)
 
 
+def get_bin_part_patterns() -> list[list[list[list[str]]]] | None:
+    value = _read(_STATE_KEY_BIN_PART_PATTERNS)
+    return value if isinstance(value, list) else None
+
+
+def set_bin_part_patterns(patterns: list[list[list[list[str]]]]) -> None:
+    _write(_STATE_KEY_BIN_PART_PATTERNS, patterns)
+
+
 def get_not_in_inventory_bins() -> list[list[list[bool]]] | None:
     value = _read(_STATE_KEY_NOT_IN_INVENTORY_BINS)
     return value if isinstance(value, list) else None
@@ -178,7 +191,10 @@ def current_layout_snapshot() -> dict[str, Any]:
     record does not read as changed."""
     bin_layout = get_bin_layout() or {}
     return _layout_snapshot(
-        bin_layout.get("layers", []), get_bin_categories(), get_not_in_inventory_bins()
+        bin_layout.get("layers", []),
+        get_bin_categories(),
+        get_not_in_inventory_bins(),
+        get_bin_part_patterns(),
     )
 
 
@@ -197,24 +213,56 @@ def set_servo_channel_angle(channel_id: Any, which: str, angle: int | None) -> N
     _write(_STATE_KEY_SERVO_CHANNEL_CALIBRATION, calibration)
 
 
+def chute_correction_key(bin_count: int, section_index: int, bin_index: int) -> str:
+    return f"n{int(bin_count)}:{int(section_index)}:{int(bin_index)}"
+
+
 def get_chute_bin_corrections() -> dict[str, int]:
     """Per-bin chute fine-tune corrections, in microsteps, keyed
-    "layer:section:bin" — encoder_native mode only (see chute.py's
-    getBinCorrection()/TARGET_BIN's correction_usteps). Mirrors
-    get_servo_channel_calibration()'s shape/storage pattern."""
+    "n<bins in the layer>:section:bin" (chute_correction_key()): a calibration
+    taught on one layer holds for every layer with the same number of bins
+    (every 6-, 12- or 18-bin layer), because those are built the same way.
+    encoder_native mode only (see chute.py's getBinCorrection()/TARGET_BIN's
+    correction_usteps)."""
     value = _read(_STATE_KEY_CHUTE_BIN_CORRECTIONS)
     return value if isinstance(value, dict) else {}
 
 
-def set_chute_bin_correction(layer_index: int, section_index: int, bin_index: int, correction_usteps: int | None) -> None:
+def set_chute_bin_correction(bin_count: int, section_index: int, bin_index: int, correction_usteps: int | None) -> None:
     # correction_usteps None clears it back to the default (0)
     corrections = get_chute_bin_corrections()
-    key = f"{layer_index}:{section_index}:{bin_index}"
+    key = chute_correction_key(bin_count, section_index, bin_index)
     if correction_usteps is None:
         corrections.pop(key, None)
     else:
         corrections[key] = int(correction_usteps)
     _write(_STATE_KEY_CHUTE_BIN_CORRECTIONS, corrections)
+
+
+def migrate_chute_corrections_to_bin_count(layer_bin_counts: dict[int, int]) -> int:
+    """Corrections used to be keyed "layer:section:bin". Re-key them by the
+    layer's bin count (see get_chute_bin_corrections()); a value already stored
+    for the count wins, and keys of layers not in `layer_bin_counts` stay as
+    they are. Idempotent. Returns how many keys were moved."""
+    corrections = get_chute_bin_corrections()
+    moved = 0
+    for key in list(corrections):
+        parts = key.split(":")
+        if len(parts) != 3 or parts[0].startswith("n"):
+            continue
+        try:
+            layer, section, bin_index = (int(p) for p in parts)
+        except ValueError:
+            continue
+        count = layer_bin_counts.get(layer)
+        if count is None:
+            continue
+        value = corrections.pop(key)
+        corrections.setdefault(chute_correction_key(count, section, bin_index), value)
+        moved += 1
+    if moved:
+        _write(_STATE_KEY_CHUTE_BIN_CORRECTIONS, corrections)
+    return moved
 
 
 def get_exit_bin() -> dict[str, int] | None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import queue
 import time
 import unittest
+import unittest.mock
 
 from defs.known_object import KnownObject
 from piece_transport import ClassificationChannelTransport
@@ -87,54 +88,50 @@ class SendingChuteReopenGateTests(unittest.TestCase):
         return shared
 
 
-    def test_gate_waits_for_settle_and_cooldown(self) -> None:
+    def test_gate_waits_only_for_the_cooldown(self) -> None:
         transport = self._mkTransportWithDrop(tracked_global_id=99)
         shared = self._mkSharedWithTransport(transport)
         gc = _GlobalConfig()
-        event_queue: queue.Queue = queue.Queue()
+        sending = _mkSending(cooldown_s=0.25, shared=shared, event_queue=queue.Queue(), gc=gc)
 
-        sending = _mkSending(
-            cooldown_s=0.25,
-            shared=shared,
-            event_queue=event_queue,
-            gc=gc,
-        )
-
-        # Settle timer elapsed, but cooldown has NOT — gate must stay closed.
-        self.assertIsNone(sending.step())
-        sending.start_time = time.time() - (FALLBACK_SETTLE_MS / 1000.0) - 0.05
+        # The piece is committed at once, but the gate stays closed for the cooldown.
         self.assertIsNone(sending.step())
         self.assertFalse(shared.get_distribution_ready())
-
-        # Advance past the cooldown — gate opens.
-        sending.start_time = time.time() - (FALLBACK_SETTLE_MS / 1000.0) - 0.3
-        next_state = sending.step()
-        self.assertEqual(DistributionState.IDLE, next_state)
+        sending.start_time = time.time() - 0.3
+        self.assertEqual(DistributionState.IDLE, sending.step())
         self.assertTrue(shared.get_distribution_ready())
 
-    def test_settle_timer_still_required_before_commit(self) -> None:
+    def test_sending_does_not_wait_for_the_piece_to_fall(self) -> None:
+        # The chute is held still in Positioning, and only when it has to move.
         transport = self._mkTransportWithDrop(tracked_global_id=3)
+        transport._exit_piece.drop_address = (2, 3, 0)  # noqa: SLF001
         shared = self._mkSharedWithTransport(transport)
         gc = _GlobalConfig()
-        event_queue: queue.Queue = queue.Queue()
+        sending = _mkSending(cooldown_s=0.0, shared=shared, event_queue=queue.Queue(), gc=gc)
 
-        sending = _mkSending(
-            cooldown_s=0.0,
-            shared=shared,
-            event_queue=event_queue,
-            gc=gc,
-        )
-        self.assertIsNone(sending.step())
-
-        # Still within settle window — piece must not commit yet.
-        self.assertFalse(shared.get_distribution_ready())
-        self.assertEqual([], gc.run_recorder.pieces)  # commit guard holds
-
-        # Jump past the settle timer — now it commits AND reopens.
-        sending.start_time = time.time() - (FALLBACK_SETTLE_MS / 1000.0) - 0.01
-        next_state = sending.step()
-        self.assertEqual(DistributionState.IDLE, next_state)
+        before = time.time()
+        self.assertEqual(DistributionState.IDLE, sending.step())
+        self.assertEqual(1, len(gc.run_recorder.pieces))
         self.assertTrue(shared.get_distribution_ready())
+        last = shared.chute_last_drop
+        self.assertEqual((2, 3, 0), last["address"])
+        self.assertEqual(float(FALLBACK_SETTLE_MS), last["settle_ms"])
+        self.assertGreaterEqual(last["at"], before)
+
+    def test_the_noted_wait_follows_the_layer_the_piece_falls_to(self) -> None:
+        from subsystems.distribution import settle_config
+
+        values = settle_config._defaults()  # noqa: SLF001
+        values["settle_ms"] = 1500
+        values["layer_3_settle_ms"] = 2500
+        for drop_layer, expected_ms in ((0, 1500), (2, 2500), (5, 1500)):
+            transport = self._mkTransportWithDrop(tracked_global_id=7)
+            transport._exit_piece.drop_layer_index = drop_layer  # noqa: SLF001
+            shared = self._mkSharedWithTransport(transport)
+            sending = _mkSending(cooldown_s=0.0, shared=shared, event_queue=queue.Queue(), gc=_GlobalConfig())
+            with unittest.mock.patch.object(settle_config, "_current", lambda: values):
+                self.assertEqual(DistributionState.IDLE, sending.step())
+            self.assertEqual(float(expected_ms), shared.chute_last_drop["settle_ms"])
 
     def test_missing_drop_piece_reopens_after_grace(self) -> None:
         transport = ClassificationChannelTransport()

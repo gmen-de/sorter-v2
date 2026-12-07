@@ -412,6 +412,24 @@ def set_api_keys(keys: dict[str, str] | None) -> None:
     _write_state(_STATE_KEY_API_KEYS, encrypted or None)
 
 
+def get_push_vapid_key() -> str | None:
+    value = _read_state("push_vapid_key")
+    return value if isinstance(value, str) else None
+
+
+def set_push_vapid_key(encrypted: str) -> None:
+    _write_state("push_vapid_key", encrypted)
+
+
+def get_push_subscriptions() -> list[dict[str, Any]]:
+    value = _read_state("push_subscriptions")
+    return value if isinstance(value, list) else []
+
+
+def set_push_subscriptions(subscriptions: list[dict[str, Any]]) -> None:
+    _write_state("push_subscriptions", subscriptions or None)
+
+
 def get_servo_states() -> dict[str, Any]:
     return _read_dict(_STATE_KEY_SERVO_STATES) or {}
 
@@ -511,3 +529,33 @@ def get_bin_inventory_next_number() -> int:
 
 def set_bin_inventory_next_number(number: int) -> None:
     _write_state(_STATE_KEY_BIN_INVENTORY_NEXT, max(1, int(number)))
+
+
+_STATE_KEY_STUDSPHERE = "studsphere"
+
+
+def get_studsphere_config() -> dict[str, Any]:
+    # The StudSphere connection (studsphere_sync.py): address, the sorter's
+    # API key (encrypted at rest, like the Nextcloud app password), and the
+    # outbox stream it last set up with.
+    value = _read_state(_STATE_KEY_STUDSPHERE)
+    if not isinstance(value, dict):
+        return {}
+
+    from secrets_crypto import decrypt_str
+
+    config = dict(value)
+    key = config.get("api_key")
+    if isinstance(key, str) and key:
+        config["api_key"] = decrypt_str(key)
+    return config
+
+
+def set_studsphere_config(config: dict[str, Any]) -> None:
+    from secrets_crypto import encrypt_str
+
+    normalized = dict(config)
+    key = normalized.get("api_key")
+    if isinstance(key, str) and key:
+        normalized["api_key"] = encrypt_str(key)
+    _write_state(_STATE_KEY_STUDSPHERE, normalized)

@@ -31,7 +31,7 @@ from subsystems.classification_channel.two_piece.flow import (
 from subsystems.distribution.idle import Idle
 from subsystems.distribution.positioning import Positioning
 from subsystems.distribution.ready import Ready
-from subsystems.distribution.sending import FALLBACK_SETTLE_MS, Sending
+from subsystems.distribution.sending import Sending
 from subsystems.distribution.states import DistributionState
 from subsystems.shared_variables import SharedVariables
 
@@ -215,6 +215,63 @@ def test_ready_goes_idle_when_positioned_piece_is_withdrawn() -> None:
     assert ready.step() == DistributionState.IDLE
 
 
+def test_ready_goes_idle_when_the_positioned_piece_is_placed_again_for_a_new_aim() -> None:
+    transport = ClassificationChannelTransport()
+    shared = _mkShared(transport)
+    ready = Ready(SimpleNamespace(), _mkGc(), shared)  # type: ignore[arg-type]
+    obj = _positioned(transport, shared)
+    assert ready.step() is None
+
+    # One classification step: withdrawn, unplaced, placed again. The slot never
+    # looks empty to READY, but the piece is no longer 'distributing'.
+    assert transport.clearPieceForDistribution(obj)
+    obj.stage = PieceStage.created
+    transport.placePieceForDistribution(obj)
+
+    assert ready.step() == DistributionState.IDLE
+    assert Idle(SimpleNamespace(), _mkGc(), shared).step() == DistributionState.POSITIONING  # type: ignore[arg-type]
+
+
+def test_head_revised_to_double_feed_while_its_chute_moves_is_aimed_again() -> None:
+    """The 17-minute wedge of 2026-11-11: C4 aimed for a classified head and
+    Positioning set off for its set bin, then a second piece showed up beside it.
+    C4 withdrew it and placed the same record again as a double feed in one step;
+    READY saw the same uuid and waited for a drop, C4 waited for a fresh aim."""
+    transport = ClassificationChannelTransport()
+    shared = _mkShared(transport)
+    gc = _mkGc()
+    ch = _mkChannel(transport, shared)
+    obj = KnownObject(part_id="3001", color_id="1")
+    obj.classification_status = ClassificationStatus.classified
+    head = _addPiece(ch, 1347, gap_to_exit=37.0, obj=obj)
+    ch._aimChuteForHead(time.monotonic())
+    # Positioning's init: aimed at the piece's own set bin, chute on its way.
+    shared.set_distribution_gate(False, reason="positioning")
+    obj.stage = PieceStage.distributing
+    obj.destination_bin = (0, 4, 0)
+    shared.distribution_positioned_uuid = obj.uuid
+
+    ch._reviseToDoubleFeed(head, None, "a second piece showed up beside it")
+    ch._aimChuteForHead(time.monotonic())  # same tick: placed again, for misc
+    assert transport.getPieceForDistributionPositioning() is obj
+    drop = _addPiece(ch, 1351, gap_to_exit=265.0)
+    drop.zone, drop.capture_done = 1, True
+
+    ready = Ready(SimpleNamespace(), gc, shared)  # type: ignore[arg-type]
+    assert ready.step() == DistributionState.IDLE  # not "waiting for a drop"
+    ch._maybeStartRotation()
+    assert ch._phase == _Phase.WAITING  # not ejected into the set bin (0, 4, 0)
+
+    assert Idle(SimpleNamespace(), gc, shared).step() == DistributionState.POSITIONING  # type: ignore[arg-type]
+    obj.stage, obj.destination_bin = PieceStage.distributing, None  # aimed again, for misc
+    shared.distribution_positioned_uuid = obj.uuid
+    ready = Ready(SimpleNamespace(), gc, shared)  # type: ignore[arg-type]
+    assert ready.step() is None and shared.distribution_ready
+    ch._maybeStartRotation()
+    assert ch._phase == _Phase.EJECTING
+    assert ch._eject_target is head and ch._stage_target is drop
+
+
 def test_sending_does_not_record_an_already_committed_piece_again() -> None:
     transport = ClassificationChannelTransport()
     previous = KnownObject()
@@ -224,9 +281,6 @@ def test_sending_does_not_record_an_already_committed_piece_again() -> None:
     shared = _mkShared(transport)
     gc = _mkGc()
     sending = Sending(SimpleNamespace(), gc, shared, queue.Queue())  # type: ignore[arg-type]
-
-    assert sending.step() is None
-    sending.start_time = time.time() - (FALLBACK_SETTLE_MS / 1000.0) - 5.0
 
     assert sending.step() == DistributionState.IDLE
     assert gc.run_recorder.pieces == []
@@ -259,8 +313,6 @@ def test_incident_hold_release_does_not_double_count_and_aims_again() -> None:
     assert ready.step() == DistributionState.SENDING
 
     sending = Sending(SimpleNamespace(), gc, shared, queue.Queue())  # type: ignore[arg-type]
-    assert sending.step() is None
-    sending.start_time = time.time() - (FALLBACK_SETTLE_MS / 1000.0) - 5.0
     assert sending.step() == DistributionState.IDLE
     assert gc.run_recorder.pieces == []
 
@@ -393,9 +445,7 @@ def test_phantom_ahead_then_real_eject_does_not_wedge_distribution() -> None:
 
     assert ready.step() == DistributionState.SENDING
     sending = Sending(SimpleNamespace(), gc, shared, queue.Queue())  # type: ignore[arg-type]
-    assert sending.step() is None
-    sending.start_time = time.time() - (FALLBACK_SETTLE_MS / 1000.0) - 5.0
-    assert sending.step() == DistributionState.IDLE
+    assert sending.step() == DistributionState.IDLE  # the chute waits in Positioning, not here
     assert gc.run_recorder.pieces == [obj45]
 
 
@@ -450,3 +500,41 @@ def test_a_ready_head_goes_out_alone_when_no_next_piece_comes() -> None:
     ch._ready_since = time.monotonic() - two_piece._HEAD_ALONE_AFTER_S - 1.0
     ch._maybeStartRotation()
     assert ch._phase == _Phase.EJECTING and ch._eject_target is head and ch._stage_target is None
+
+
+def test_stall_auto_clear_books_nothing_into_the_exit_bin() -> None:
+    transport = ClassificationChannelTransport()
+    shared = _mkShared(transport)
+    ch = _mkChannel(transport, shared)
+    obj = _positioned(transport, shared)
+    _addPiece(ch, 3, gap_to_exit=20.0, obj=obj, placed=True)
+    cleared = SimpleNamespace(cleared=True, output_deg_moved=144.0, reason="cleared")
+    address = SimpleNamespace(layer_index=2, section_index=3, bin_index=0)
+
+    with (
+        patch.object(two_piece, "configuredExitBin", return_value={}),
+        patch.object(two_piece, "aimAtExitBin", return_value=(address, None)),
+        patch.object(two_piece, "clearChannelByAdvancing", return_value=cleared),
+    ):
+        ch.attemptStallAutoClear(max_output_deg=720.0)
+
+    assert obj.destination_bin is None
+
+
+def test_stall_auto_clear_does_not_turn_while_the_exit_bin_cannot_catch() -> None:
+    transport = ClassificationChannelTransport()
+    shared = _mkShared(transport)
+    ch = _mkChannel(transport, shared)
+    obj = KnownObject()
+    _addPiece(ch, 3, gap_to_exit=20.0, obj=obj, placed=False)
+
+    with (
+        patch.object(two_piece, "configuredExitBin", return_value={}),
+        patch.object(two_piece, "aimAtExitBin", return_value=(None, "layer 3 is switched off")),
+        patch.object(two_piece, "clearChannelByAdvancing", side_effect=AssertionError("turned")),
+    ):
+        result = ch.attemptStallAutoClear(max_output_deg=720.0)
+
+    assert not result.cleared
+    assert list(ch._pieces) == [3]
+    assert obj.distributed_at is None

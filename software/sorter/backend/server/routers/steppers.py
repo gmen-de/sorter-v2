@@ -451,6 +451,9 @@ def getState() -> StateResponse:
 def pause() -> CommandResponse:
     if shared_state.command_queue is None:
         raise HTTPException(status_code=500, detail="Command queue not initialized")
+    from push_notifications.watcher import getPushWatcher
+
+    getPushWatcher().noteOperatorStop()
     event = PauseCommandEvent(tag="pause", data=PauseCommandData())
     shared_state.command_queue.put(event)
     return CommandResponse(success=True)
@@ -553,6 +556,13 @@ def jitter_stepper(
     any output gear reduction). The motion is symmetric and returns to start.
     """
     _ensure_manual_motion_allowed("jitter a stepper")
+    from subsystems.distribution import chute_stall_recovery
+
+    if chute_stall_recovery.isActive():
+        raise HTTPException(
+            status_code=409,
+            detail="Automatic chute recovery is in progress; wait for it or press Stop first.",
+        )
     if cycles <= 0 or cycles > 5000:
         raise HTTPException(status_code=400, detail="cycles must be in (0, 5000]")
     if speed <= 0:

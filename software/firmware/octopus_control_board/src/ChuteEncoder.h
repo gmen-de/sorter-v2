@@ -41,6 +41,8 @@
 #include <atomic>
 #include <stdint.h>
 
+#include "Stepper.h"
+
 class ChuteEncoder {
 public:
     ChuteEncoder(uint32_t pin_a, uint32_t pin_b);
@@ -64,6 +66,12 @@ public:
     // event was detected. Only meaningful when isIndexSynced() is true.
     int32_t getCountAtIndex() { return _count_at_index.load(); }
     void clearIndexSynced() { _index_synced.store(false); }
+
+    // The stepper that turns the ring. Its position is captured inside the ISR
+    // at the first index event after clearIndexSynced(), so homing does not
+    // depend on how far the chute travels before the main loop reacts.
+    void setPositionSource(Stepper* stepper) { _position_source = stepper; }
+    int32_t getPositionAtIndex() { return _position_at_index.load(); }
 
     // Drops the running interval average and the index lockout counter, and
     // re-stamps the last-edge clock to right now. Call before starting a
@@ -116,6 +124,12 @@ private:
     std::atomic<uint32_t> _avg_interval_us{0};
     std::atomic<bool> _index_synced{false};
     std::atomic<int32_t> _count_at_index{0};
+    std::atomic<int32_t> _position_at_index{0};
+    Stepper* _position_source = nullptr;
+    // The first edges after a standstill are timed from wherever the ring
+    // happened to rest, often a fraction of a magnet pitch. Seeding the average
+    // with that made every normal interval look like the gap, for good.
+    std::atomic<uint8_t> _edges_to_skip{0};
     // Both sensors detect the same physical index gap a few transitions
     // apart (their fixed mechanical offset) - this blocks the second
     // detection from being latched as its own, separate index event. ISR-

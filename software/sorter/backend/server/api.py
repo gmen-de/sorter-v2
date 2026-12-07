@@ -121,6 +121,9 @@ from server.routers.recovery import router as recovery_router
 from server.routers.stallguard import router as stallguard_router
 from server.routers.servos import router as servos_router
 from server.routers.chute import router as chute_router
+from server.routers.chute_calibration import router as chute_calibration_router
+from server.routers.c4_trace import router as c4_trace_router
+from server.routers.feeder_handoff_trace import router as feeder_handoff_trace_router
 from server.routers.bins import router as bins_router
 from server.routers.cameras import router as cameras_router
 from server.routers.camera_feeds import router as camera_feeds_router
@@ -155,8 +158,10 @@ from server.routers.leds import router as leds_router
 from server.routers.fans import router as fans_router
 from server.routers.driver_temperatures import router as driver_temperatures_router
 from server.routers.receipt_printer import router as receipt_printer_router
+from server.routers.studsphere import router as studsphere_router
 from server.routers.zones import router as zones_router
 from server.routers.nextcloud import router as nextcloud_router
+from server.routers.push import router as push_router
 
 app.include_router(hardware_router)
 app.include_router(steppers_router)
@@ -164,6 +169,9 @@ app.include_router(recovery_router)
 app.include_router(stallguard_router)
 app.include_router(servos_router)
 app.include_router(chute_router)
+app.include_router(chute_calibration_router)
+app.include_router(c4_trace_router)
+app.include_router(feeder_handoff_trace_router)
 app.include_router(bins_router)
 app.include_router(cameras_router)
 app.include_router(camera_feeds_router)
@@ -199,7 +207,9 @@ app.include_router(leds_router)
 app.include_router(fans_router)
 app.include_router(driver_temperatures_router)
 app.include_router(receipt_printer_router)
+app.include_router(studsphere_router)
 app.include_router(nextcloud_router)
+app.include_router(push_router)
 
 # ---------------------------------------------------------------------------
 # Lifecycle
@@ -250,6 +260,12 @@ async def onStartup() -> None:
     from server.nextcloud_sync import getNextcloudSyncer
 
     getNextcloudSyncer().start()
+    from studsphere_sync import getStudSphereSyncer
+
+    getStudSphereSyncer().start()
+    from push_notifications.watcher import getPushWatcher
+
+    getPushWatcher().start()
 
 
 @app.on_event("shutdown")
@@ -261,6 +277,12 @@ async def onShutdown() -> None:
     from server.nextcloud_sync import getNextcloudSyncer
 
     getNextcloudSyncer().stop()
+    from studsphere_sync import getStudSphereSyncer
+
+    getStudSphereSyncer().stop()
+    from push_notifications.watcher import getPushWatcher
+
+    getPushWatcher().stop()
 
 
 # ---------------------------------------------------------------------------
@@ -836,7 +858,7 @@ def getPerfHistory(window_s: float = 300.0) -> Response:
 
 @app.get("/runtime-stats/rates")
 def getRuntimeRates(since: float, bucket_s: float = 60.0) -> Response:
-    """Pieces seen, classified and multi-dropped per bucket since ``since``."""
+    """Pieces seen, classified, multi-dropped and exited per bucket since ``since``."""
     import piece_records
 
     return _jsonResponse({"bucket_s": bucket_s, "buckets": piece_records.rateBuckets(since, bucket_s)})

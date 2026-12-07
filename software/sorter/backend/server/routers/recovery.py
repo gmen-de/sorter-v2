@@ -24,10 +24,16 @@ def list_shakes() -> dict[str, Any]:
 def shake(stepper: str, profile: str) -> dict[str, Any]:
     import recovery
     from server.routers.steppers import _ensure_manual_motion_allowed, _resolve_stepper
+    from subsystems.distribution import chute_stall_recovery
 
     _ensure_manual_motion_allowed("shake a channel")
     if recovery.running():
         raise HTTPException(status_code=409, detail="A recovery is moving the channels; stop it first.")
+    if chute_stall_recovery.isActive():
+        raise HTTPException(
+            status_code=409,
+            detail="Automatic chute recovery is in progress; wait for it or press Stop first.",
+        )
     try:
         chosen = recovery.shakeProfile(profile)
     except ValueError as exc:

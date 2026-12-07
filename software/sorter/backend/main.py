@@ -713,10 +713,25 @@ def main() -> None:
                     gc.logger.warning(f"Failed to open servo: {e}. Continuing without initialization.")
             _checkServoBusHealth(gc, irl)
 
+        chute_homed_early = False
         if not _noPowerModeActive(gc):
             from subsystems.classification_channel.two_piece.spoke_home import (
                 maybeRunSpokeHome,
             )
+            from subsystems.distribution.exit_bin import configuredExitBin
+
+            # Clearing the classification channel drops into the exit bin when
+            # one is set, so the chute has to know where it is before that.
+            early_chute = getattr(irl, "chute", None)
+            if early_chute is not None and not gc.disable_chute and configuredExitBin() is not None:
+                shared_state.setHardwareStatus(homing_step="Homing distributor...")
+                gc.logger.info("Homing chute first: the classification channel clears into the exit bin...")
+                try:
+                    if not early_chute.home():
+                        raise RuntimeError("Chute homing failed.")
+                except Exception as e:
+                    raise RuntimeError(f"Chute homing failed: {e}") from e
+                chute_homed_early = True
 
             shared_state.setHardwareStatus(homing_step="Aligning classification channel...")
             if not maybeRunSpokeHome(gc, irl, irl_config, vision):
@@ -738,7 +753,9 @@ def main() -> None:
         )
 
         chute = getattr(next_controller.coordinator.distribution, "chute", None) if hasattr(next_controller, "coordinator") else None
-        if chute is not None and not _noPowerModeActive(gc) and not gc.disable_chute:
+        if chute_homed_early:
+            gc.logger.info("Chute already homed.")
+        elif chute is not None and not _noPowerModeActive(gc) and not gc.disable_chute:
             gc.logger.info("Homing chute...")
             try:
                 if chute.home():

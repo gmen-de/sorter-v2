@@ -36,6 +36,9 @@ def reset_system() -> Dict[str, Any]:
             }
 
         reset_fn = shared_state._hardware_reset_fn
+        from push_notifications.watcher import getPushWatcher
+
+        getPushWatcher().noteOperatorStop()
         shared_state.setHardwareStatus(homing_step="Resetting...")
 
         try:

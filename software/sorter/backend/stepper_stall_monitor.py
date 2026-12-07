@@ -33,6 +33,7 @@ import time
 
 import fleet_telemetry
 from global_config import GlobalConfig
+from subsystems.distribution import chute_stall_recovery
 
 STEPPER_STALL_INCIDENT_KIND = "stepper_stall"
 CHUTE_NEEDS_HOMING_INCIDENT_KIND = "chute_needs_homing"
@@ -99,6 +100,10 @@ class StepperStallMonitor:
 
         # 2) Rising edges: a newly stalled motor lost steps -> drop its home ref.
         newly = now_stalled - self._prev_stalled
+        # Whether the machine was sorting when this stall came, read before the
+        # pause below is asked for: a chute recovery that works sets it sorting
+        # again only then, never after the operator had paused it.
+        was_running = bool(newly) and self._controller_running()
         if newly:
             self._gc.logger.error(f"Stepper stall detected on {sorted(newly)}.")
             self._invalidate_home(irl, newly)
@@ -120,6 +125,25 @@ class StepperStallMonitor:
         chute = getattr(irl, "chute", None)
         chute_unhomed = chute is not None and not bool(getattr(chute, "homed", True))
         self._sync_incident(now_stalled, chute_unhomed, self._controller_live())
+
+        # A fresh stall specifically on the chute's own stepper: try the
+        # bounded auto-recovery the operator specified (chute_stall_recovery.py)
+        # before anyone's hands are needed. Runs after _sync_incident above,
+        # so the incident (and the coordinator's resulting pause) is already
+        # in place by the time its first hardware command goes out.
+        if newly and chute is not None and not chute_stall_recovery.isActive():
+            chute_stepper_name = getattr(getattr(chute, "stepper", None), "name", None)
+            if chute_stepper_name is not None and chute_stepper_name in newly:
+                chute_stall_recovery.start(self._gc, chute, resume_after=was_running)
+
+    def _controller_running(self) -> bool:
+        try:
+            import server.shared_state as shared_state
+
+            controller = shared_state.controller_ref
+            return getattr(getattr(controller, "state", None), "value", None) == "running"
+        except Exception:
+            return False
 
     def _request_pause_if_running(self) -> None:
         try:
@@ -166,6 +190,10 @@ class StepperStallMonitor:
     def _sync_incident(
         self, stalled: set[str], chute_unhomed: bool, controller_live: bool
     ) -> None:
+        if chute_stall_recovery.isActive():
+            # The recovery thread owns the incident (and is publishing its own
+            # progress onto it) while it runs; don't stomp that every poll.
+            return
         rs = self._gc.runtime_stats
         active = rs.activeIncident()
         active_kind = active.get("kind") if isinstance(active, dict) else None

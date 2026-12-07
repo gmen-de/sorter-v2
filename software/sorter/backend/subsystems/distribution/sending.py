@@ -9,6 +9,7 @@ from irl.config import IRLInterface
 from global_config import GlobalConfig
 from utils.event import knownObjectToEvent
 from defs.known_object import PieceStage
+from .settle_config import settleMsFor
 
 
 # Physics-derived settle wait, replacing a flat 2000ms for every layer -
@@ -116,21 +117,30 @@ class Sending(BaseState):
                     self.shared.set_distribution_gate(True, reason=None)
                     return DistributionState.IDLE
                 return None
-            self._settle_ms = chuteSettleMsForPiece(
-                getattr(self.piece, "intended_layer_index", None),
-                self._settleAdjustMsForLayer(getattr(self.piece, "intended_layer_index", None)),
+            # The live setting (Settings > Tuning > Chute settle wait): one
+            # wait for every piece unless its layer or the open bottom has its
+            # own. The physics-derived per-layer times above are shown on the
+            # storage-layers page only; they proved too short in practice.
+            self._settle_ms = float(
+                settleMsFor(getattr(self.piece, "drop_layer_index", None), self._layerCount())
             )
+            # Sending does not wait for the piece to fall: Positioning holds
+            # the chute and the doors still for the rest of this time, but
+            # only when the next piece needs one of them to move (a piece to
+            # the same bin as this one does not).
+            self.shared.chute_last_drop = {
+                "at": self.start_time,
+                "settle_ms": self._settle_ms,
+                "address": getattr(self.piece, "drop_address", None),
+            }
 
         elapsed_ms = (now - self.start_time) * 1000
         settle_ms = self._settle_ms
-        self._setOccupancyState("sending.wait_chute_settle")
-        if elapsed_ms < settle_ms:
-            return None
 
         # Commit the piece once (stats, event, recorder) — must not repeat
         # even if we decide to hold the gate for additional cooldown below.
         if not self._committed:
-            self.logger.info(f"Sending: settle complete ({elapsed_ms:.0f}ms)")
+            self.logger.info(f"Sending: dropped, the chute needs {settle_ms:.0f}ms to be clear")
             self._setOccupancyState("sending.commit_piece")
             if self.piece and self._alreadyCommitted(self.piece):
                 # The drop slot still holds the piece committed on an earlier
@@ -168,17 +178,11 @@ class Sending(BaseState):
         self.shared.set_distribution_gate(True, reason=None)
         return DistributionState.IDLE
 
-    def _settleAdjustMsForLayer(self, layer_index: Optional[int]) -> int:
-        if layer_index is None or layer_index < 0:
-            return 0
+    def _layerCount(self) -> Optional[int]:
         try:
-            layers = self.irl.distribution_layout.layers
-            if 0 <= layer_index < len(layers):
-                adjust = getattr(layers[layer_index], "settle_adjust_ms", 0)
-                return int(adjust) if isinstance(adjust, int) and not isinstance(adjust, bool) else 0
+            return len(self.irl.distribution_layout.layers)
         except Exception:
-            pass
-        return 0
+            return None
 
     @staticmethod
     def _alreadyCommitted(piece) -> bool:
@@ -186,7 +190,7 @@ class Sending(BaseState):
 
     def _shouldReopenGate(self) -> bool:
         elapsed_since_drop = time.time() - self.start_time
-        required_s = (self._settle_ms / 1000.0) + self._cooldown_s
+        required_s = self._cooldown_s
         if elapsed_since_drop < required_s:
             return False
         return True

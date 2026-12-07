@@ -19,6 +19,7 @@ from .blind_arc import BlindArc, forward
 from .dispense_gate import DispenseGate
 from .exit_step import ExitStep, exitStep
 from .held import FreeTurn, HeldAtLanding, HeldPieces
+from .handoff_trace import ExitTrace, FeedTrace
 
 # A deliberately simple pulsing state machine on the new perception stack.
 #
@@ -76,6 +77,9 @@ class PulsePerceptionFeeding(BaseState):
         self._config_loaded_at: float = 0.0
         # One piece per hand-off: C2 into C3, C3 into the classification channel.
         self._gates: dict[int, DispenseGate] = {2: DispenseGate(), 3: DispenseGate()}
+        # Times each hand-off down the feeder, for /api/feeder/handoff-trace.
+        self._exit_traces: dict[int, ExitTrace] = {2: ExitTrace(2), 3: ExitTrace(3)}
+        self._feed_trace = FeedTrace()
         # Output degrees each channel has been moved forward, and the pieces
         # it carries through the part of its ring its camera cannot see.
         self._odometer: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
@@ -85,6 +89,11 @@ class PulsePerceptionFeeding(BaseState):
         # Per-channel monotonic timestamp of the last frame that reported a piece
         # in the drop zone. Drives the C2/C3 drop-zone occupancy latch.
         self._drop_seen_at: dict[int, float] = {}
+        # C1 worst-case override (see config.py's c1_worst_case_* fields):
+        # when C2's drop zone has stayed occupied this long and C3/C4
+        # have both run empty, pulse C1 regardless of C2's drop zone.
+        self._c1_worst_case_stuck_since: float | None = None
+        self._c1_worst_case_active: bool = False
         # One piece in the opening at a time (exit_step.py): when each channel's
         # last move ends (wall clock, like a frame's time), the forward stroke a
         # shake still owes, and the back-offs and shakes made for the lead.
@@ -96,6 +105,17 @@ class PulsePerceptionFeeding(BaseState):
         # distribution state machines, so the dashboard can show it live and
         # explain a slow run instead of just a low ppm number.
         self._channel_status: dict[int, str] = {}
+
+    def _exitTrace(self, channel: int) -> ExitTrace:
+        traces = self.__dict__.setdefault("_exit_traces", {})
+        if channel not in traces:
+            traces[channel] = ExitTrace(channel)
+        return traces[channel]
+
+    def _feedTrace(self) -> FeedTrace:
+        if "_feed_trace" not in self.__dict__:
+            self._feed_trace = FeedTrace()
+        return self._feed_trace
 
     def _cfg(self) -> PulsePerceptionConfig:
         now = time.monotonic()
@@ -279,8 +299,12 @@ class PulsePerceptionFeeding(BaseState):
             if gate3.observe(c3, now_mono):
                 self._on_ch3_dispense()
                 self._noteFall(3, gate3)
+                self._exitTrace(3).noteFall(gate3.fell_track_id, time.time())
             classification_ready = self._classification_ready(cfg)
             gate3_open = gate3.exitAllowed(now_mono)
+            self._exitTrace(3).observe(
+                c3, states.get(4, EMPTY_STATE), classification_ready, gate3_open, time.time()
+            )
             action = feederChannelAction(
                 c3,
                 downstream_clear=classification_ready and gate3_open,
@@ -310,9 +334,13 @@ class PulsePerceptionFeeding(BaseState):
             gate2 = self._gate(2, cfg)
             if gate2.observe(c2, now_mono):
                 self._noteFall(2, gate2)
+                self._exitTrace(2).noteFall(gate2.fell_track_id, time.time())
             c3_drop_clear = not c3.in_drop
             gate2_open = gate2.exitAllowed(now_mono)
             c3_has_room = self._hasRoom(3, c3, cfg.ch3_max_pieces)
+            self._exitTrace(2).observe(
+                c2, c3, c3_drop_clear and c3_has_room, gate2_open, time.time()
+            )
             action = feederChannelAction(
                 c2,
                 downstream_clear=c3_drop_clear and gate2_open and c3_has_room,
@@ -338,21 +366,25 @@ class PulsePerceptionFeeding(BaseState):
 
         if cfg.enable_ch1:
             # C1 has no exit zone of its own; it just advances unless C2's drop
-            # zone is occupied.
+            # zone is occupied. The worst-case override (see
+            # _c1WorstCaseActive) can push through that gate once the whole
+            # line below has genuinely dried up.
             stepper = self.irl.c_channel_1_rotor_stepper
-            if (
-                c1Action(c2) == Action.ADVANCE
-                and self._hasRoom(2, c2, cfg.ch2_max_pieces)
-                and not self._busy(stepper)
-            ):
-                self._move(
-                    "ch1",
+            worst_case = self._c1WorstCaseActive(c2, c3, states.get(4, EMPTY_STATE), now_mono, cfg)
+            c1_may_feed = (c1Action(c2) == Action.ADVANCE or worst_case) and self._hasRoom(
+                2, c2, cfg.ch2_max_pieces
+            )
+            self._feedTrace().observe(c2, c1_may_feed, time.time())
+            if c1_may_feed and not self._busy(stepper):
+                if self._move(
+                    "ch1_worst_case" if worst_case else "ch1",
                     1,
                     stepper,
                     cfg.ch1_pulse_output_deg,
                     cfg.ch1_pulse_pause_ms,
                     cfg,
-                )
+                ):
+                    self._feedTrace().notePulse(cfg.ch1_pulse_output_deg, worst_case)
 
     def _publishChannelStatus(
         self,
@@ -445,6 +477,39 @@ class PulsePerceptionFeeding(BaseState):
             gearedMicrosteps(stepper, CHANNEL_OUTPUT_GEAR_RATIO, sign),
             speed=channelMoveSpeed(cfg, channel),
         )
+
+    def _c1WorstCaseActive(self, c2, c3, c4, now: float, cfg: PulsePerceptionConfig) -> bool:
+        """Whether the C1 worst-case override (see config.py) should pulse C1
+        regardless of C2's drop zone right now. Trips once C2's drop zone has
+        stayed continuously occupied for ``c1_worst_case_stuck_s`` with C3 and
+        C4 both empty the whole time; clears once C2 holds more than
+        ``c1_worst_case_resume_pieces`` pieces."""
+        if not cfg.c1_worst_case_enabled:
+            self._c1_worst_case_stuck_since = None
+            self._c1_worst_case_active = False
+            return False
+        if self._c1_worst_case_active:
+            if int(getattr(c2, "n_pieces", 0) or 0) > cfg.c1_worst_case_resume_pieces:
+                self.gc.logger.info("PulsePerception: C1 worst-case override resumed normal gating")
+                self._c1_worst_case_active = False
+                self._c1_worst_case_stuck_since = None
+            return self._c1_worst_case_active
+        downstream_dry = (
+            int(getattr(c3, "n_pieces", 0) or 0) == 0 and int(getattr(c4, "n_pieces", 0) or 0) == 0
+        )
+        if c2.in_drop and downstream_dry:
+            if self._c1_worst_case_stuck_since is None:
+                self._c1_worst_case_stuck_since = now
+            elif now - self._c1_worst_case_stuck_since >= cfg.c1_worst_case_stuck_s:
+                self._c1_worst_case_active = True
+                self.gc.logger.warning(
+                    "PulsePerception: C1 worst-case override tripped — C2 drop zone stuck "
+                    f"{now - self._c1_worst_case_stuck_since:.0f}s with C3/C4 empty; "
+                    "pulsing C1 regardless of C2's drop zone"
+                )
+        else:
+            self._c1_worst_case_stuck_since = None
+        return self._c1_worst_case_active
 
     def _hasRoom(self, channel: int, state, most: int) -> bool:
         """Fewer than ``most`` pieces on the channel, counting the ones it is
@@ -554,6 +619,10 @@ class PulsePerceptionFeeding(BaseState):
                 self._shake_owed[channel] = step.deg
             if step.kind != "push" or step.why:
                 self._noteExitStep(channel, lead, pieces[1] if len(pieces) > 1 else None, step)
+            if channel in (2, 3):
+                self._exitTrace(channel).noteMove(
+                    step.kind, step.deg, step.why, lead, pieces[1] if len(pieces) > 1 else None, time.time()
+                )
             if channel in self._gates:
                 self._gates[channel].notePush(lead)
         # IDLE / FREEZE: no move.

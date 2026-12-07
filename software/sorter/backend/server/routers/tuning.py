@@ -61,6 +61,28 @@ def set_pulse_perception_config(body: dict[str, Any]) -> dict[str, Any]:
     return {"config": updated}
 
 
+@router.get("/api/tuning/chute-settle")
+def get_chute_settle_config() -> dict[str, Any]:
+    from subsystems.distribution import settle_config
+
+    fields = settle_config.fieldMeta()
+    values = settle_config.read()
+    return {"config": {f["key"]: values[f["key"]] for f in fields}, "fields": fields}
+
+
+@router.post("/api/tuning/chute-settle")
+def set_chute_settle_config(body: dict[str, Any]) -> dict[str, Any]:
+    """Saved values apply to the next piece, with no restart."""
+    from subsystems.distribution import settle_config
+
+    try:
+        values = settle_config.save(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    fields = settle_config.fieldMeta()
+    return {"config": {f["key"]: values[f["key"]] for f in fields}, "fields": fields}
+
+
 @router.get("/api/tuning/feeder-pulse-perception/hold")
 def get_pulse_perception_hold() -> dict[str, Any]:
     """Each exit's hold after a fall, as measured from how long pieces take to land."""

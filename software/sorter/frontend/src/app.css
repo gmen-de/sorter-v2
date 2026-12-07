@@ -235,6 +235,23 @@
 	--gap-panels: 1rem;
 }
 
+/* A screen used with a finger (docs/layout.md#touch-screens). A page opts in by
+   putting this class on its root; the sizes step together, as they do above.
+   Nothing is set from a media query here: the app decides when a screen is a
+   touch screen, so the same page can be shown at either density. */
+.touch-density {
+	--size-control: 2.75rem;
+	--size-control-sm: 2.75rem;
+	--size-control-lg: 3.25rem;
+	--pad-control: 1rem;
+	--pad-control-sm: 0.875rem;
+	--switch-w: 3.25rem;
+	--switch-h: 1.875rem;
+	--size-tab: 3rem;
+	--size-menu-item: 2.75rem;
+	--pad-row: 1rem;
+}
+
 /* ------------------------------------------------------------------- type
    Geist, with Geist Mono for what someone copies (docs/type.md). Both are
    self-hosted (src/routes/+layout.svelte), because a machine may be offline. */

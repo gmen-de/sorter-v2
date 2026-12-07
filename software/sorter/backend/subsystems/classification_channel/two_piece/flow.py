@@ -15,13 +15,16 @@ from defs.known_object import (
 from piece_cycles import CycleRecorder
 from runtime_stats import C4_WAITING_FOR_CHUTE, C4_WAITING_FOR_PIECE
 from subsystems.classification_channel.five_sector_platter import C4FiveSectorPlatter
+from subsystems.distribution.exit_bin import aimAtExitBin, configuredExitBin, raiseExitBinIncident
 
 from .. import crop_quality
 from .base import Rev01BaseState
 from .channel_clear import (
     ChannelClearResult,
+    channelOccupied,
     clearChannelByAdvancing,
 )
+from . import aim_trace
 from .constants import C4_TRAVEL_SIGN
 from .context import SimpleStateMachineRev01Context
 
@@ -221,6 +224,10 @@ _RESUME_GAP_S = 1.0
 # Safety ceilings so a move that never resolves can't wedge the machine forever.
 _EJECT_TIMEOUT_S = 15.0
 _STAGE_TIMEOUT_S = 15.0
+# Staging stops the platter as soon as the drop zone has been clear this long,
+# instead of finishing the move to the holding band: the feeder may send the next
+# piece once the channel reports ready, which it only does when the platter stands.
+_STAGE_EARLY_STOP_CLEAR_S = 0.12
 
 # Stall-watchdog progress signal: a tracked piece's gap-to-exit must change by
 # more than this (output deg) to count as the piece actually moving. Well above
@@ -270,6 +277,9 @@ class _TrackedPiece:
         self.progress_gap: Optional[float] = None
         self.created_at = now
         self.last_seen = now
+        # When it was classified, aimed for and ejected, and where it stood
+        # each time (aim_trace.py).
+        self.trace: dict = {"track_id": track_id, "first_seen_at": time.time()}
         # Burst capture (drop zone only) has finished -> safe to rotate the piece
         # out of the drop zone.
         self.capture_done = False
@@ -366,6 +376,13 @@ class TwoPieceClassificationChannel(Rev01BaseState):
 
     The single-piece SIMPLE_STATE_MACHINE_REV01 path is untouched.
     """
+
+    # When the last piece was ejected (wall clock), for the aim trace.
+    _last_ejected_wall: Optional[float] = None
+    # Was the channel reporting ready on the previous tick (for the aim trace),
+    # and since when has the drop zone been clear while the platter turns in staging.
+    _was_ready: bool = False
+    _stage_clear_since: Optional[float] = None
 
     def __init__(
         self,
@@ -486,24 +503,36 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         """Forced recovery for a wedged channel: rotate forward (occupancy-checked,
         blocking) until perception sees the channel empty or the budget runs out.
 
-        The sweep opens every layer door first (``clearChannelByAdvancing``), so
-        the whole channel — the piece the chute was aimed for plus anything else
-        riding the platter — goes to the bottom bucket. Nothing here has been
-        routed piece-by-piece, and letting an unrouted mixture drop into a
-        customer's sorted bin is worse than losing it to the bucket. A placed
-        head whose chute is already aimed is still committed to distribution
-        first (so distribution doesn't wedge waiting for a drop that a forced
-        rotation already performed), but its bin is cleared so the record says
-        where it actually went. The rest have their in-flight objects abandoned,
-        and anything still in distribution's slot is withdrawn."""
+        The whole channel — the piece the chute was aimed for plus anything else
+        riding the platter — goes to the discard: the exit bin when one is set,
+        otherwise the bucket under open doors (``clearChannelByAdvancing``).
+        Nothing here has been routed piece-by-piece, and letting an unrouted
+        mixture drop into a customer's sorted bin is worse. An exit bin that
+        cannot catch stops the sweep before anything moves or is recorded. A
+        placed head whose chute is already aimed is still committed to
+        distribution first (so distribution doesn't wedge waiting for a drop
+        that a forced rotation already performed), but with no bin: neither
+        the bucket nor the exit bin is booked. The rest have their in-flight
+        objects abandoned, and anything still in distribution's slot is
+        withdrawn."""
+        where = "the bucket"
+        raw_exit = configuredExitBin()
+        if raw_exit is not None and channelOccupied(self.gc) is not False:
+            address, problem = aimAtExitBin(self.gc, self.irl, raw_exit)
+            if address is None:
+                self.logger.warning(
+                    f"{LOG_TAG} stall auto-clear: not turning, the exit bin cannot be used: {problem}"
+                )
+                raiseExitBinIncident(self.gc, problem or "unknown reason")
+                return ChannelClearResult(False, True, 0.0, "exit_bin_unavailable")
+            where = "the exit bin"
         placed = self._pendingPlacedPiece()
         if placed is not None and self._headReady(placed):
             obj = placed.known_object
             if obj is not None and obj.destination_bin is not None:
                 self.logger.warning(
                     f"{LOG_TAG} stall auto-clear: placed head track={placed.track_id} was aimed at "
-                    f"bin {obj.destination_bin}, but the sweep runs with the doors open — "
-                    f"recording it as a bucket passthrough"
+                    f"bin {obj.destination_bin}, but the sweep goes to {where}"
                 )
                 obj.destination_bin = None
                 obj.updated_at = time.time()
@@ -511,7 +540,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 obj,
                 "swept",
                 "The classification channel stopped making progress, so the machine turned it "
-                "with every door open to clear it; this piece went to the bucket, not its bin.",
+                f"to clear it; this piece went to {where}, not its bin.",
             )
             self._commitToDistribution(placed)
             self.logger.info(
@@ -533,7 +562,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                     tp.known_object,
                     "swept",
                     "The classification channel stopped making progress, so the machine turned "
-                    "it with every door open to clear it; this piece went to the bucket.",
+                    f"it to clear it; this piece went to {where}.",
                 )
                 try:
                     tp.worker.abandonInFlightObject(
@@ -555,8 +584,8 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             self._multi_drop_streak = 0
             self._multi_drop_last_ts = -1.0
             self._cycles.drop()
-            # The sweep ran with every door open and emptied the channel, so no
-            # loose piece is left to protect the bins from.
+            # The sweep emptied the channel into the discard, so no loose piece
+            # is left to protect the bins from.
             self._releaseBucket("stall auto-clear emptied the channel")
             self._enterPhase(_Phase.WAITING)
         return result
@@ -587,6 +616,9 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         # clear AND the platter has settled — i.e. "rotation complete, drop empty".
         ready = self._phase == _Phase.WAITING and (not state.in_drop) and stopped
         self.setClassificationReady(ready, "waiting + drop clear + stopped")
+        if ready and not self._was_ready:
+            self._traceReady()
+        self._was_ready = ready
         if not ready:
             self._ready_since = None
         elif self._ready_since is None:
@@ -603,6 +635,8 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         # Classification results arrive on background threads — apply them every
         # tick regardless of phase.
         self._applyResults(now)
+        self._traceAimReady()
+        self._traceZones()
 
         if self._phase == _Phase.WAITING:
             if stopped:
@@ -1061,6 +1095,10 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 )
                 return None
             self._unplace(tp)
+            self.logger.warning(
+                f"{LOG_TAG} track={tp.track_id} revised to a double feed: withdrew it from "
+                f"distribution to aim again for misc"
+            )
         if group is None:
             self._multi_drop_seq += 1
             group = self._multi_drop_seq
@@ -1128,6 +1166,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         tp.capture_done = True
         self._cycles.multiDrop()
         tp.result_applied = True
+        self._traceEvent(tp, "classified")
         self.noteProgress()
         self._ensureKnownObject(tp)
         obj = tp.known_object
@@ -1240,6 +1279,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             if result is not None or error is not None:
                 tp.worker.updateKnownObjectWithResult(result, error)
                 tp.result_applied = True
+                self._traceEvent(tp, "classified")
                 self.noteProgress()
                 self._checkCircling(tp)
             elif (now - ctx.classify_started_at) > ctx.config.classify_timeout_s:
@@ -1253,6 +1293,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 )
                 tp.worker.updateKnownObjectWithResult(None, "timeout")
                 tp.result_applied = True
+                self._traceEvent(tp, "classified")
                 self.noteProgress()
 
     def _aimChuteForHead(self, now: float) -> None:
@@ -1285,6 +1326,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                     )
                     tp.worker.emitKnownObject()
                 tp.result_applied = True
+                self._traceEvent(tp, "classified")
                 self.logger.warning(
                     f"{LOG_TAG} stray head track={tp.track_id} never classified -> misc"
                 )
@@ -1301,6 +1343,8 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             obj.classification_status = ClassificationStatus.unknown
         self.transport.placePieceForDistribution(obj)
         tp.placed = True
+        tp.trace["prev_ejected_at"] = self._last_ejected_wall
+        self._traceEvent(tp, "aim_requested")
         self.noteProgress()
         self.logger.info(
             f"{LOG_TAG} aiming chute for head track={tp.track_id} "
@@ -1472,11 +1516,13 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             self._stage_target = None
             self._enterPhase(_Phase.WAITING)
             return
-        if not stopped:
-            return
         drop_clear = (not state.in_drop) and not any(
             tp.zone == _ZONE_DROP for tp in self._pieces.values()
         )
+        if not stopped:
+            self._stopWhenDropClear(drop_clear, now)
+            return
+        self._stage_clear_since = None
         if drop_clear:
             self.logger.info(f"{LOG_TAG} staged -> holding (drop clear)")
             if self._stage_target is not None:
@@ -1523,6 +1569,22 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         self.startOutputMove(
             C4_TRAVEL_SIGN * move, self.ctx.config.precise_converge_speed_usteps_per_s
         )
+
+    def _stopWhenDropClear(self, drop_clear: bool, now: float) -> None:
+        """Staging only needs the drop zone clear: stop the platter once it has
+        been for a moment, rather than after the whole move to the holding band.
+        The piece rests wherever it is (the head logic treats the gap between
+        zones as part of the queue), and the channel reports ready sooner."""
+        if not drop_clear:
+            self._stage_clear_since = None
+            return
+        if self._stage_clear_since is None:
+            self._stage_clear_since = now
+            return
+        if now - self._stage_clear_since >= _STAGE_EARLY_STOP_CLEAR_S:
+            self.logger.info(f"{LOG_TAG} staging: drop zone clear, stopping the platter early")
+            self._stage_clear_since = None
+            self.stopStepper()
 
     def _pushOffLingeringEject(self, now: float) -> bool:
         """Push off a piece that was committed as ejected but still sits at the
@@ -1683,9 +1745,66 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             exit_turn=lambda: turn,
         )
 
+    def _traceEvent(self, tp: _TrackedPiece, name: str) -> None:
+        """Note a moment in this piece's trace: when, where it stood (gap to the
+        exit, zone) and whether the platter was turning. First time only."""
+        if f"{name}_at" in tp.trace:
+            return
+        gap = tp.gap_to_exit
+        tp.trace[f"{name}_at"] = time.time()
+        tp.trace[f"{name}_gap_deg"] = None if gap is None else round(float(gap), 1)
+        tp.trace[f"{name}_zone"] = {
+            _ZONE_DROP: "drop", _ZONE_EXIT: "exit", _ZONE_PRECISE: "precise",
+        }.get(tp.zone, "between")
+        tp.trace[f"{name}_platter_turning"] = getattr(self, "_phase", _Phase.WAITING) != _Phase.WAITING
+
+    def _traceAimReady(self) -> None:
+        """The chute is aimed for the placed piece (distribution's READY): note
+        it the first time, for the piece holding the slot."""
+        tp = self._pendingPlacedPiece()
+        if tp is not None and "aim_ready_at" not in tp.trace and self._headReady(tp):
+            self._traceEvent(tp, "aim_ready")
+
+    def _traceReady(self) -> None:
+        """The channel just reported ready for the feeder: note it for the pieces
+        that have left the drop zone since the last time it did."""
+        for tp in self._pieces.values():
+            if "left_drop_at" in tp.trace and "ready_at" not in tp.trace:
+                self._traceEvent(tp, "ready")
+
+    def _traceZones(self) -> None:
+        """Note the first time each piece stands out of the drop zone ("left_drop")
+        and at the exit ("at_exit"), so the aim trace can tell whether a piece
+        waited for the platter or for distribution's single slot."""
+        for tp in self._pieces.values():
+            if tp.zone != _ZONE_DROP:
+                self._traceEvent(tp, "left_drop")
+            if tp.zone == _ZONE_EXIT:
+                self._traceEvent(tp, "at_exit")
+
+    def _finishTrace(self, tp: _TrackedPiece) -> None:
+        trace = tp.trace
+        self._traceEvent(tp, "ejected")
+        self._last_ejected_wall = trace.get("ejected_at")
+        obj = tp.known_object
+        if obj is not None:
+            trace["piece_uuid"] = obj.uuid
+            trace["part_id"] = obj.part_id
+            trace["classification_status"] = str(getattr(obj.classification_status, "value", obj.classification_status))
+            dest = getattr(obj, "destination_bin", None)
+            trace["destination_bin"] = list(dest) if dest else None
+            trace["chute_move_started_at"] = obj.distribution_motion_started_at
+            trace["positioned_at"] = obj.distribution_positioned_at
+        trace["double_feed"] = tp.double_feed
+        aim_trace.finish(trace)
+
     def _commitToDistribution(self, tp: _TrackedPiece) -> None:
         # The placed piece leaves the platter into the chute: move it to
         # distribution's drop slot and count it as a C4 exit.
+        try:
+            self._finishTrace(tp)
+        except Exception as exc:
+            self.logger.warning(f"{LOG_TAG} aim trace failed: {exc}")
         self.transport.advanceTransport()
         tp.ejected = True
         tp.ejected_at = time.monotonic()

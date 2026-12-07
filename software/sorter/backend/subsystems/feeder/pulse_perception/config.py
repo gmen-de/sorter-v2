@@ -62,6 +62,18 @@ class PulsePerceptionConfig:
     # whenever C2's drop zone is clear.
     ch1_pulse_output_deg: float = 1.0
     ch1_pulse_pause_ms: int = 300
+    # Worst-case escape hatch. C1 has no camera, so a long piece can rest on it
+    # while still overhanging into C2's drop zone: C2 reads that spot as
+    # occupied forever (the piece never actually lands there) and C1 freezes
+    # waiting for a drop zone that will never clear on its own. On its own,
+    # "C2's drop zone has been occupied a while" is normal — pieces flow
+    # through it constantly. It only means a genuine jam once C3 and C4 have
+    # ALSO run empty: nothing has gotten past C2 in a while either way. Once
+    # both hold for c1_worst_case_stuck_s, C1 pulses regardless of C2's drop
+    # zone until C2 holds more than c1_worst_case_resume_pieces pieces.
+    c1_worst_case_enabled: bool = False
+    c1_worst_case_stuck_s: float = 60.0
+    c1_worst_case_resume_pieces: int = 5
     # Gate C3 forward motion on the downstream classification channel being
     # ready to accept a piece (avoids double-drops into the same sector).
     gate_ch3_on_classification_ready: bool = True
@@ -138,6 +150,9 @@ FIELD_META: list[dict] = [
     {"section": "Exit pulse", "key": "exit_pulse_pause_ms", "label": "Exit pause between pulses (ms)", "type": "int", "default": _DEFAULTS.exit_pulse_pause_ms, "description": "Pause after each exit pulse so the downstream channel registers the piece before another nudge."},
     {"section": "C1 (bulk)", "key": "ch1_pulse_output_deg", "label": "C1 bulk pulse distance (output deg)", "type": "float", "default": _DEFAULTS.ch1_pulse_output_deg, "description": "C1 (bulk) has no camera — it just pulses forward this far whenever C2's drop zone is clear."},
     {"section": "C1 (bulk)", "key": "ch1_pulse_pause_ms", "label": "C1 pause between pulses (ms)", "type": "int", "default": _DEFAULTS.ch1_pulse_pause_ms, "description": "Pause between C1 bulk pulses."},
+    {"section": "C1 (bulk)", "key": "c1_worst_case_enabled", "label": "C1 worst-case override", "type": "bool", "default": _DEFAULTS.c1_worst_case_enabled, "description": "C1 has no camera: a long piece can rest on it while still overhanging into C2's drop zone, which then reads as occupied forever and freezes C1. When C2's drop zone has stayed occupied this long AND C3 and C4 have both run empty the whole time (so the whole line below has genuinely dried up, not just one slow piece passing through), pulse C1 anyway until C2 holds enough pieces again. Off by default."},
+    {"section": "C1 (bulk)", "key": "c1_worst_case_stuck_s", "label": "C1 worst-case: C2 stuck for (s)", "type": "float", "default": _DEFAULTS.c1_worst_case_stuck_s, "description": "How long C2's drop zone must have stayed continuously occupied, with C3 and C4 both empty the whole time, before the worst-case override starts pulsing C1 regardless."},
+    {"section": "C1 (bulk)", "key": "c1_worst_case_resume_pieces", "label": "C1 worst-case: resume once C2 holds more than (pieces)", "type": "int", "default": _DEFAULTS.c1_worst_case_resume_pieces, "description": "Once the worst-case override is pulsing C1, it stops and C1 returns to its normal drop-zone gate once C2 holds more pieces than this."},
     {"section": "Channels", "key": "gate_ch3_on_classification_ready", "label": "Gate C3 on classification ready", "type": "bool", "default": _DEFAULTS.gate_ch3_on_classification_ready, "description": "Hold C3 from pushing a piece into the classification channel (C4) until C4 reports it is ready to accept one. Prevents two pieces landing in the same spot."},
     {"section": "Hand-off", "key": "ch3_max_pieces", "label": "Most pieces on C3", "type": "int", "default": _DEFAULTS.ch3_max_pieces, "description": "C2 hands C3 no new piece while C3 holds this many. Crowded pieces on C3 sit touching, and C3's exit then drops two at once onto the classification channel. 0 = no limit."},
     {"section": "Hand-off", "key": "ch2_max_pieces", "label": "Most pieces on C2", "type": "int", "default": _DEFAULTS.ch2_max_pieces, "description": "C1 adds nothing to C2 while C2 holds this many, so a heavy pour from the hopper does not flood C2 and pack C3 behind it. 0 = no limit."},

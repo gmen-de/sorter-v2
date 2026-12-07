@@ -95,6 +95,12 @@ KINDS: dict[str, IncidentKind] = {
             actions=("rehome_chute",),
         ),
         IncidentKind(
+            "exit_bin_unavailable",
+            title="Exit bin cannot be used",
+            todo="Nothing may drop while the exit bin cannot take it: {problem}. Put that right, or pick another exit bin, then press Done.",
+            actions=("done",),
+        ),
+        IncidentKind(
             "distribution_servo_bus_offline",
             title="Bin doors not answering",
             todo="The door servos are not responding. Check their cable and power, then press Done.",

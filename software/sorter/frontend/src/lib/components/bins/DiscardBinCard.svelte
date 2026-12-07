@@ -86,7 +86,7 @@
 	<div class="flex flex-col gap-3">
 		<p class="text-sm text-ink-muted">
 			{exitBin
-				? 'Pieces with no matching bin (unrecognized, oversized, or held back during a double-feed) are routed to the bin below instead of falling through the bottom.'
+				? 'The bin below is the discard: pieces with no matching bin (unrecognized, oversized, or held back during a double-feed) go into it and nothing falls through the bottom. Like the discard, it keeps no record of what is in it. While it cannot be used, the machine waits.'
 				: "Pieces with no matching bin (unrecognized, oversized, or held back during a double-feed) fall straight through every layer's open doors to the tray below the chute."}
 		</p>
 		<div class="flex flex-wrap items-end gap-3">

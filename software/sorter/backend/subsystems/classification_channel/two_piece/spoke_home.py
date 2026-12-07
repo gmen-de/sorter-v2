@@ -374,9 +374,16 @@ def clearPiecesFromChannel(
     # both agree on direction and on when the channel is actually empty.
     from .channel_clear import clearChannelByAdvancing
 
-    clearChannelByAdvancing(
+    result = clearChannelByAdvancing(
         gc, irl, irl_config, label="C4 rev01 spoke home pre-purge"
     )
+    if getattr(result, "reason", None) == "exit_bin_unavailable":
+        # Aligning turns the platter too, and with the doors open from start-up
+        # anything on it would fall past the exit bin.
+        raise RuntimeError(
+            "The classification channel was not cleared, because the exit bin cannot be used. "
+            "Put the exit bin right or pick another one, then home again."
+        )
 
 
 def maybeRunSpokeHome(

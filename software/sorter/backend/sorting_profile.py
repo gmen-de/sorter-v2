@@ -35,7 +35,7 @@ ANY_COLOR = "any_color"
 # Each step drops one suffix; base_part_ids lists the results, nearest first.
 _BASE_PART_STEPS = (
     re.compile(r"assy\d*$"),
-    re.compile(r"(pb|pr|pat|ps)\d+[a-z]?[LR]?$"),
+    re.compile(r"(pb|pr|pat|ps|p)\d+[a-z]?[LR]?$"),
     re.compile(r"c\d\d$"),
     re.compile(r"(?<=\d)[a-z]$"),
 )
@@ -105,15 +105,26 @@ class ProfileRouter:
         part = str(part_id)
         color = None if color_id in (None, "", ANY_COLOR) else str(color_id)
         # A variant never fills a kit: kits take only the exact parts they list.
-        for candidate, kits in ((part, True), *((base, False) for base in base_part_ids(part))):
-            category = self._match(candidate, color, kit_is_full, kits)
+        candidates = ((part, True), *((base, False) for base in base_part_ids(part)))
+        for candidate, kits in candidates:
+            category = self._matchRule(candidate, color, kit_is_full, kits)
             if category is not None:
                 return category
+        # A per-part category fallback (Hive's own catalog category for parts
+        # no rule claims) is weaker evidence than a rule on the base part: a
+        # printed/patterned variant's own fallback entry (if it has one) must
+        # not win over its base mold's explicit bin, so this is tried only
+        # once every candidate above - exact id, then each base - has had its
+        # chance at a real rule.
+        if self.fallback_by == "category":
+            for candidate, _kits in candidates:
+                if candidate in self.fallback_map:
+                    return self.fallback_map[candidate]
         if self.fallback_by == "color" and color is not None:
             return f"color_{color}"
         return self.default
 
-    def _match(
+    def _matchRule(
         self,
         part: str,
         color: Optional[str],
@@ -140,8 +151,6 @@ class ProfileRouter:
             if colors is not None and color not in colors:
                 continue
             return category
-        if self.fallback_by == "category" and part in self.fallback_map:
-            return self.fallback_map[part]
         return None
 
 

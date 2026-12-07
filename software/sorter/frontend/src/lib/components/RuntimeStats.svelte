@@ -21,7 +21,7 @@
 	import { getBackendHttpBase, machineHttpBaseUrlFromWsUrl } from '$lib/backend';
 	import { getMachineContext } from '$lib/machines/context';
 
-	type Bucket = { t: number; seen: number; classified: number; multi_drop: number };
+	type Bucket = { t: number; seen: number; classified: number; multi_drop: number; exited: number };
 
 	let { span }: { span: RuntimeSpan } = $props();
 
@@ -75,7 +75,13 @@
 		const byIndex = new Map(buckets.map((b) => [Math.round((b.t - since) / bucket), b]));
 		return Array.from({ length: n }, (_, i) => {
 			const b = byIndex.get(i);
-			return { t: since + i * bucket, seen: b?.seen ?? 0, classified: b?.classified ?? 0, multi: b?.multi_drop ?? 0 };
+			return {
+				t: since + i * bucket,
+				seen: b?.seen ?? 0,
+				classified: b?.classified ?? 0,
+				multi: b?.multi_drop ?? 0,
+				exit: b?.exited ?? 0
+			};
 		});
 	});
 
@@ -86,7 +92,7 @@
 		return (slots.size * slot) / 60;
 	});
 
-	function sum(key: 'seen' | 'classified' | 'multi'): number {
+	function sum(key: 'seen' | 'classified' | 'multi' | 'exit'): number {
 		return points.reduce((a, p) => a + p[key], 0);
 	}
 
@@ -97,12 +103,20 @@
 		const seen = p ? p.seen : sum('seen');
 		const classified = p ? p.classified : sum('classified');
 		const multi = p ? p.multi : sum('multi');
+		// Settled with no bin of its own: routed to the discard (configured
+		// exit bin, or the open bottom without one) — not the same set as
+		// "not classified", since a classified piece with no matching rule
+		// ends up here too.
+		const exit = p ? p.exit : sum('exit');
 		return {
 			hint: p ? timeLabel(p.t) : SPAN_HINT[span],
 			classifiedRate: minutes ? classified / minutes : null,
 			feedRate: minutes ? seen / minutes : null,
 			multiPct: seen ? (multi / seen) * 100 : null,
 			classifiedPct: seen ? (classified / seen) * 100 : null,
+			classifiedCount: classified,
+			exitCount: exit,
+			exitPct: seen ? (exit / seen) * 100 : null,
 			seen
 		};
 	});
@@ -153,7 +167,7 @@
 </script>
 
 <div class="h-full overflow-y-auto">
-	<div class="grid grid-cols-2 gap-px bg-line">
+	<div class="grid grid-cols-3 gap-px bg-line">
 		<div class="bg-surface">
 			<Stat label="Classified a minute" value={fmtRate(shown.classifiedRate)} unit="ppm" hint={shown.hint} />
 		</div>
@@ -161,10 +175,16 @@
 			<Stat label="Fed a minute" value={fmtRate(shown.feedRate)} unit="ppm" hint={shown.hint} />
 		</div>
 		<div class="bg-surface">
+			<Stat label="Part Counter" value={shown.classifiedCount} hint={shown.hint} />
+		</div>
+		<div class="bg-surface">
 			<Stat label="Multi-drop rate" value={fmtPct(shown.multiPct)} hint="Of pieces seen" />
 		</div>
 		<div class="bg-surface">
 			<Stat label="Classified" value={fmtPct(shown.classifiedPct)} hint="Of pieces seen" />
+		</div>
+		<div class="bg-surface">
+			<Stat label="Exit Counter" value={fmtPct(shown.exitPct)} hint={`${shown.exitCount} pieces`} />
 		</div>
 	</div>
 

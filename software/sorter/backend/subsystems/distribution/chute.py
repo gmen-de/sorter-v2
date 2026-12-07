@@ -12,8 +12,14 @@ from hardware_settings.chute import (
     DEFAULT_POSITION_CHECK_EVERY,
     DEFAULT_SECTION_WIDTH_DEG,
 )
-from bin_layout_store import get_chute_bin_corrections
+from bin_layout_store import (
+    chute_correction_key,
+    get_chute_bin_corrections,
+    migrate_chute_corrections_to_bin_count,
+)
 from irl.bin_layout import DistributionLayout
+from hardware.bus import MCUBusError
+from .move_log import Move, recordMoveInBackground
 
 if TYPE_CHECKING:
     from hardware.sorter_interface import ChuteEncoder, StepperMotor, DigitalInputPin
@@ -62,6 +68,15 @@ HOME_SPEED_MICROSTEPS_PER_SEC = -1000
 # The chute's moves start and end at this speed; they cruise at the operating speed.
 MIN_SPEED_MICROSTEPS_PER_SEC = 16
 HOME_TIMEOUT_MS = 15000
+# Encoder homing looks for the gap from both sides and retries; the firmware
+# gives up on its own after 30 s.
+ENCODER_HOME_TIMEOUT_MS = 35000
+# The firmware sometimes takes a neighbouring magnet edge for the index gap,
+# which puts zero degrees off. It shows as a difference between the two sides'
+# sightings that is not the usual one (a wrong edge is about 100 µsteps off, a
+# right one repeats within 2). Such a homing is done again, up to this often.
+HOME_GAP_TOLERANCE_USTEPS = 10
+ENCODER_HOME_TRIES = 5
 
 
 @dataclass
@@ -108,6 +123,16 @@ class Chute:
         # last zeroed (see _homeEncoder()) — the reference point for
         # position_check.checkPositionEncoder()'s drift comparison.
         self._encoder_zero_count: int | None = None
+        # The move log (move_log.py): the bin move not yet checked, the step
+        # target last sent, and when the chute was last seen to have arrived.
+        self._pending_move: Move | None = None
+        self._sent_target_usteps: int | None = None
+        self._arrived_at: float | None = None
+        # Sign of the last commanded move's delta (output degrees, before
+        # gearing - the gear ratio is always positive so the sign survives it
+        # unchanged). What a stall recovery backs away from: "the direction
+        # the chute came from" is simply the reverse of this.
+        self._last_move_direction: int = 1
         self.layout = layout
         self.num_sections = max(1, int(num_sections))
         self.section_width_deg = float(section_width_deg)
@@ -122,6 +147,7 @@ class Chute:
         self.pieces_since_check = 0
         self.checking = False
         self.home_correction_usteps = int(home_correction_usteps)
+        self._migrateBinCorrections()
         self._pushAimingToFirmware()
         self._syncHomedFromFirmware()
 
@@ -152,6 +178,10 @@ class Chute:
                 self.chute_encoder.clear_homed()
             except Exception as exc:
                 self.logger.warning(f"Chute: could not clear the firmware's homed flag: {exc}")
+
+    @property
+    def last_move_direction(self) -> int:
+        return self._last_move_direction
 
     @property
     def section_pitch_deg(self) -> float:
@@ -362,6 +392,7 @@ class Chute:
     def moveToAngle(self, target: float, max_speed: int | None = None) -> int | None:
         """Start a move at the operating speed, or at `max_speed` when given; the
         estimated duration in ms, or None if the board refused it."""
+        self._pending_move = None
         if self.chute_position_sensor in ("encoder", "encoder_native"):
             # encoder_native's own bin-routing (moveToBin -> _moveToBinNative)
             # bypasses this entirely; a raw angle target (jog UI, homing
@@ -370,6 +401,8 @@ class Chute:
             # "encoder" mode uses.
             return self._moveToAngleEncoder(target, max_speed=max_speed, blocking=False)
         delta_stepper_angle, target = self._deltaToTarget(target)
+        if delta_stepper_angle != 0:
+            self._last_move_direction = 1 if delta_stepper_angle > 0 else -1
         current = self.current_angle
         speed = int(max_speed or self.operating_speed_microsteps_per_second)
         estimated_ms = self.stepper.estimateMoveDegreesMs(delta_stepper_angle, max_speed=speed)
@@ -409,6 +442,8 @@ class Chute:
         # For logging/duration-estimate purposes only - the firmware does
         # its own shortest-path wrap independently of this.
         delta_deg = ((target_norm - current + 180.0) % 360.0) - 180.0
+        if delta_deg != 0:
+            self._last_move_direction = 1 if delta_deg > 0 else -1
         speed = int(max_speed or self.operating_speed_microsteps_per_second)
         estimated_ms = self.stepper.estimateMoveDegreesMs(delta_deg * GEAR_RATIO, max_speed=speed)
         timeout_ms = max(1, estimated_ms + timeout_buffer_ms)
@@ -425,7 +460,13 @@ class Chute:
             f"Chute: moving{'(blocking)' if blocking else ''} from {current:.1f}° to {target_norm:.1f}° "
             f"at {speed} µsteps/s (encoder step-pos, target_usteps={target_usteps}, est_ms={estimated_ms})"
         )
-        self.chute_encoder.move_to_step_pos(target_usteps)
+        try:
+            self.chute_encoder.move_to_step_pos(target_usteps)
+        except MCUBusError as exc:
+            if not self._isBusyRefusal(exc):
+                raise
+            return None
+        self._sent_target_usteps = target_usteps
         if not blocking:
             return estimated_ms
         start = time.monotonic()
@@ -439,13 +480,74 @@ class Chute:
     def isBinReachable(self, address: BinAddress) -> bool:
         return self.getAngleForBin(address) is not None
 
+    @staticmethod
+    def _isBusyRefusal(exc: Exception) -> bool:
+        return "still moving" in str(exc)
+
+    def _counterUsteps(self) -> int:
+        """The step counter in the frame the firmware's step targets are in."""
+        position = self.stepper.position
+        to_physical = getattr(self.stepper, "_logical_to_physical_steps", None)
+        return int(to_physical(position) if to_physical else position)
+
     def moveToBin(self, address: BinAddress) -> int | None:
+        """Start the move to a bin and log it; the estimated duration in ms, or
+        None if it was refused."""
+        if self.chute_encoder is None or self.gc.disable_chute:
+            return self._startBinMove(address)
+        now = time.time()
+        move = Move(now, address.layer_index, address.section_index, address.bin_index)
+        try:
+            move.was_moving = not self.stepper.stopped
+            move.from_usteps = self._counterUsteps()
+        except Exception as exc:
+            self.logger.warning(f"Chute: could not read the position before a move: {exc}")
+        if self._arrived_at is not None:
+            move.dwell_s = round(now - self._arrived_at, 2)
+        self._pending_move = None
+        self._sent_target_usteps = None
+        estimated_ms = self._startBinMove(address)
+        if estimated_ms is None:
+            move.refused = True
+            recordMoveInBackground(move, self.logger)
+        else:
+            move.target_usteps = self._sent_target_usteps
+            self._pending_move = move
+            self._arrived_at = None
+        return estimated_ms
+
+    def verifyArrival(self) -> None:
+        """Call once the chute has stopped after moveToBin(): is it where it was
+        sent?"""
+        move, self._pending_move = self._pending_move, None
+        if move is None:
+            return
+        self._arrived_at = time.time()
+        try:
+            move.arrived_usteps = self._counterUsteps()
+        except Exception as exc:
+            self.logger.warning(f"Chute: could not read the position after a move: {exc}")
+        if move.arrived_usteps is not None and move.target_usteps is not None:
+            half = CHUTE_ENCODER_USTEPS_PER_REV // 2
+            move.error_usteps = (move.arrived_usteps - move.target_usteps + half) % CHUTE_ENCODER_USTEPS_PER_REV - half
+            if abs(move.error_usteps) > 2:
+                self.logger.error(
+                    f"Chute: stopped {move.error_usteps:+d} µsteps off its target (layer={move.layer} "
+                    f"section={move.section} bin={move.bin}, target={move.target_usteps}, at={move.arrived_usteps})"
+                )
+        recordMoveInBackground(move, self.logger)
+
+    def _startBinMove(self, address: BinAddress) -> int | None:
         if self.chute_position_sensor == "encoder_native":
             return self._moveToBinNative(address)
         target = self.getAngleForBin(address)
         if target is None:
             self.logger.error(f"Chute: bin {address} is unreachable")
             return None
+        if self.chute_position_sensor == "encoder":
+            # The taught per-bin step correction (the encoder_native firmware
+            # applies it itself in TARGET_BIN) as degrees on this path.
+            target += self.getBinCorrection(address) / CHUTE_ENCODER_USTEPS_PER_REV * 360.0
         self.logger.info(
             f"Chute: moveToBin layer={address.layer_index} section={address.section_index} bin={address.bin_index} -> {target:.2f}°"
         )
@@ -465,6 +567,8 @@ class Chute:
         if target is None:
             self.logger.error(f"Chute: bin {address} is unreachable")
             return None
+        if self.chute_position_sensor == "encoder":
+            target += self.getBinCorrection(address) / CHUTE_ENCODER_USTEPS_PER_REV * 360.0
         return self.moveToAngleBlocking(target, timeout_buffer_ms=timeout_buffer_ms)
 
     def _moveToBinNative(
@@ -491,6 +595,8 @@ class Chute:
             return None
         current = self.current_angle
         delta_deg = ((target_angle - current + 180.0) % 360.0) - 180.0
+        if delta_deg != 0:
+            self._last_move_direction = 1 if delta_deg > 0 else -1
         speed = int(self.operating_speed_microsteps_per_second)
         estimated_ms = self.stepper.estimateMoveDegreesMs(delta_deg * GEAR_RATIO, max_speed=speed)
         timeout_ms = max(1, estimated_ms + timeout_buffer_ms)
@@ -505,9 +611,16 @@ class Chute:
         # Speed travels WITH this one request (see ChuteEncoder.target_bin())
         # instead of a separate, stateful SET_SPEED_LIMITS write beforehand -
         # no _setSpeed() call needed here any more.
-        target_usteps = self.chute_encoder.target_bin(
-            address.layer_index, num_bins, flat_bin_index, correction_usteps, speed
-        )
+        try:
+            target_usteps = self.chute_encoder.target_bin(
+                address.layer_index, num_bins, flat_bin_index, correction_usteps, speed
+            )
+        except MCUBusError as exc:
+            if not self._isBusyRefusal(exc):
+                raise
+            self.logger.warning(f"Chute: the board refused the move to {address}: it is still moving")
+            return None
+        self._sent_target_usteps = target_usteps
         expected_usteps = round(target_angle % 360.0 / 360.0 * CHUTE_ENCODER_USTEPS_PER_REV) + correction_usteps
         if target_usteps != expected_usteps:
             self.logger.warning(
@@ -530,9 +643,31 @@ class Chute:
         self.pieces_since_check += 1
         return estimated_ms
 
+    def layerBinCount(self, layer_index: int) -> int:
+        """How many bins a layer has in all. The taught corrections are kept
+        per bin count, so every layer of the same size shares them."""
+        try:
+            return sum(len(section.bins) for section in self.layout.layers[layer_index].sections)
+        except (IndexError, AttributeError):
+            return 0
+
+    def binCorrectionKey(self, address: BinAddress) -> str:
+        return chute_correction_key(
+            self.layerBinCount(address.layer_index), address.section_index, address.bin_index
+        )
+
     def getBinCorrection(self, address: BinAddress) -> int:
-        key = f"{address.layer_index}:{address.section_index}:{address.bin_index}"
-        return int(get_chute_bin_corrections().get(key, 0))
+        return int(get_chute_bin_corrections().get(self.binCorrectionKey(address), 0))
+
+    def _migrateBinCorrections(self) -> None:
+        """Corrections were once kept per layer; they are kept per bin count now."""
+        try:
+            counts = {i: self.layerBinCount(i) for i in range(len(self.layout.layers))}
+            moved = migrate_chute_corrections_to_bin_count({i: n for i, n in counts.items() if n})
+            if moved:
+                self.logger.info(f"Chute: {moved} taught bin corrections now kept per bin count.")
+        except Exception as exc:
+            self.logger.warning(f"Chute: could not migrate the taught bin corrections: {exc}")
 
     def _pushAimingToFirmware(self) -> None:
         """encoder_native only: push the aiming geometry and home correction
@@ -626,6 +761,8 @@ class Chute:
             return False
 
     def home(self) -> bool:
+        self._pending_move = None
+        self._arrived_at = None
         if self.chute_encoder is not None:
             return self._homeEncoder()
         return self._homeEndstop()
@@ -644,20 +781,27 @@ class Chute:
         """
         self.logger.info("Chute: homing via magnet-ring encoder (firmware-driven)")
         assert self.chute_encoder is not None
-        self.chute_encoder.start_homing()
-        start = time.monotonic()
-        status: dict = {}
-        while True:
-            if (time.monotonic() - start) * 1000 > HOME_TIMEOUT_MS:
-                self.logger.error(f"Chute: encoder homing timed out after {HOME_TIMEOUT_MS}ms")
+        for attempt in range(1, ENCODER_HOME_TRIES + 1):
+            usual = self._usualGapDiff()
+            start = time.monotonic()
+            if not self._runFirmwareHoming():
+                self._logHomingResult(False, time.monotonic() - start, self._readHomingResult())
                 return False
-            status = self.chute_encoder.get_homing_status()
-            if status["failed"]:
-                self.logger.error("Chute: encoder homing failed (firmware-reported)")
-                return False
-            if status["homed"] and not status["active"]:
+            result = self._readHomingResult()
+            gap_diff = result[0] if result else None
+            wrong = gap_diff is not None and usual is not None and abs(gap_diff - usual) > HOME_GAP_TOLERANCE_USTEPS
+            self._logHomingResult(not wrong, time.monotonic() - start, result)
+            if not wrong:
                 break
-            time.sleep(0.05)
+            self.logger.warning(
+                f"Chute: homing {attempt}/{ENCODER_HOME_TRIES} rejected: the index gap was seen "
+                f"{gap_diff:+d} µsteps apart, usually {usual:+d}; its zero is off. Homing again."
+            )
+        else:
+            # The firmware believes the last zero; it must not.
+            self.markUnhomed("no homing found the index gap where it usually is")
+            self.logger.error(f"Chute: encoder homing gave up after {ENCODER_HOME_TRIES} tries")
+            return False
         self._encoder_zero_count = self.chute_encoder.get_count()
         if not self._backoffToFirstBin():
             return False
@@ -665,6 +809,58 @@ class Chute:
         self._homed = True
         self.pieces_since_check = 0
         return True
+
+    def _runFirmwareHoming(self) -> bool:
+        self.chute_encoder.start_homing()
+        start = time.monotonic()
+        while True:
+            if (time.monotonic() - start) * 1000 > ENCODER_HOME_TIMEOUT_MS:
+                self.logger.error(f"Chute: encoder homing timed out after {ENCODER_HOME_TIMEOUT_MS}ms")
+                return False
+            status = self.chute_encoder.get_homing_status()
+            if status["failed"]:
+                self.logger.error("Chute: encoder homing failed (firmware-reported)")
+                return False
+            if status["homed"] and not status["active"]:
+                return True
+            time.sleep(0.05)
+
+    def _usualGapDiff(self) -> int | None:
+        from .homing_log import usualGapDiff
+
+        try:
+            return usualGapDiff()
+        except Exception as exc:
+            self.logger.warning(f"Chute: could not read the earlier homings: {exc}")
+            return None
+
+    def _readHomingResult(self) -> tuple[int, int, int | None] | None:
+        """(gap_diff_usteps, attempts, shift_usteps) of the homing just done;
+        None if the firmware doesn't say."""
+        try:
+            return self.chute_encoder.get_homing_result()
+        except Exception as exc:
+            self.logger.warning(f"Chute: no homing result (older firmware?): {exc}")
+            return None
+
+    def _logHomingResult(
+        self, ok: bool, duration_s: float, result: tuple[int, int, int | None] | None
+    ) -> None:
+        from .homing_log import recordHoming
+
+        # The difference should be nearly the same every time; a change in it
+        # points at the sensors or the magnet ring.
+        gap_diff, attempts, shift = result or (None, None, None)
+        if result:
+            shift_text = "unknown" if shift is None else f"{shift:+d} µsteps"
+            self.logger.info(
+                f"Chute: index gap seen from both sides {gap_diff:+d} µsteps apart (attempts={attempts}); "
+                f"zero moved since the last homing: {shift_text}"
+            )
+        try:
+            recordHoming(ok, shift, gap_diff, attempts, duration_s, self.pieces_since_check)
+        except Exception as exc:
+            self.logger.warning(f"Chute: could not record the homing: {exc}")
 
     def _homeEndstop(self) -> bool:
         self.logger.info("Chute: homing via sensor")

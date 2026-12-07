@@ -13,7 +13,7 @@
 	import ProgressBar from '$lib/components/ui/ProgressBar.svelte';
 	import Skeleton from '$lib/components/ui/Skeleton.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
-	import { categoryLabel, formatLastSeen, formatRelativeTime, pieceTooltip, previewUrl } from './pieces';
+	import { categoryLabel, formatLastSeen, formatRelativeTime, partPatternLabel, pieceTooltip, previewUrl } from './pieces';
 	import QuantityBadge from './QuantityBadge.svelte';
 	import type { BinContentItem, BinContents, BinInfo, SetMeta, SetProgressSummary } from './types';
 
@@ -64,6 +64,10 @@
 	} = $props();
 
 	const catLabel = $derived(categoryLabel(bin.category_ids));
+	const partLabel = $derived(partPatternLabel(bin.part_patterns));
+	// A bin with no category but a pinned part still has somewhere pieces are
+	// meant to go, so it should not read as "Unassigned" either.
+	const tileLabel = $derived(catLabel || partLabel);
 
 	// Server-grouped items: unique part+color(+status) rows carrying `count`,
 	// already sorted count DESC — one thumb per kind, quantity shown as a badge.
@@ -139,12 +143,12 @@
 			</span>
 			<div class="flex min-w-0 flex-col items-start gap-1">
 				<span
-					class="line-clamp-2 min-w-0 text-sm leading-5 {catLabel
+					class="line-clamp-2 min-w-0 text-sm leading-5 {tileLabel
 						? `font-medium ${isCurrent ? 'text-success-ink' : 'text-ink'}`
 						: 'text-ink-muted'}"
-					title={catLabel || 'No category assigned'}
+					title={tileLabel || 'No category assigned'}
 				>
-					{catLabel || (bin.not_in_inventory ? 'Any category' : 'Unassigned')}
+					{tileLabel || (bin.not_in_inventory ? 'Any category' : 'Unassigned')}
 				</span>
 				{#if bin.not_in_inventory}
 					<span title="Takes only pieces missing from the active BrickLink inventory (.bsx)">
@@ -165,8 +169,8 @@
 				</span>
 			{/if}
 			<Button
-				size="sm"
-				variant="ghost"
+				size="lg"
+				variant="secondary"
 				icon={FolderOutput}
 				label="Empty bin {bin.global_index + 1}"
 				disabled={clearDisabled || !contents || contents.piece_count === 0}
@@ -204,7 +208,7 @@
 	<button
 		type="button"
 		onclick={onOpenDetails}
-		aria-label="Open bin {bin.global_index + 1}{catLabel ? `, ${catLabel}` : ''}"
+		aria-label="Open bin {bin.global_index + 1}{tileLabel ? `, ${tileLabel}` : ''}"
 		class="-mx-1 flex min-h-[5rem] flex-1 flex-col items-stretch justify-start rounded-item p-1 text-left transition-colors {layerEnabled
 			? 'hover:bg-hover'
 			: 'cursor-not-allowed'}"

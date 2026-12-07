@@ -76,6 +76,7 @@ class InterfaceCommandCode(BaseCommandCode):
     CHUTE_ENCODER_CLEAR_HOMED = 0x5C  # no payload; firmware-authoritative "not homed" - see ChuteEncoder.clear_homed()
     CHUTE_ENCODER_START_RANDOM_STRESS = 0x5D  # payload: int32 min_usteps, int32 max_usteps, int32 min_delta_usteps
     CHUTE_ENCODER_STOP_RANDOM_STRESS = 0x5E  # no payload
+    CHUTE_ENCODER_GET_HOMING_RESULT = 0x5F  # response: int32 gap difference (usteps), uint8 attempts, int32 zero shift, bool shift known
 
 
 # STEPPER_DRV_READ_TEMPERATURE's two non-temperature answers: nothing plugged
@@ -189,6 +190,20 @@ class ChuteEncoder:
             "active": bool(obs.get("chute_homing_active")),
             "failed": bool(obs.get("chute_homing_failed")),
         }
+
+    def get_homing_result(self) -> tuple[int, int, int | None]:
+        """(gap_diff_usteps, attempts, shift_usteps) of the last homing: where
+        the index gap was seen from the second side minus the first, the tries
+        it took, and how far the new zero lay from the previous one (None when
+        there was nothing to compare with, or the firmware doesn't say). Raises
+        on firmware that homes from one side only."""
+        res = self._dev.send_command(InterfaceCommandCode.CHUTE_ENCODER_GET_HOMING_RESULT, self._channel, b"")
+        gap_diff, attempts = struct.unpack_from("<iB", res.payload)
+        shift = None
+        if len(res.payload) >= 10:
+            value, known = struct.unpack_from("<i?", res.payload, 5)
+            shift = value if known else None
+        return gap_diff, attempts, shift
 
     def set_home_correction(self, correction_usteps: int) -> None:
         """Override the firmware's built-in home-offset default (the fixed

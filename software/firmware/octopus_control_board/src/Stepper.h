@@ -51,6 +51,11 @@ public:
     void motion_update_tick(); // Must be called at STEP_MOTION_UPDATE_RATE_HZ
     void setSpeedLimits(uint32_t min_speed, uint32_t max_speed);
     void setAcceleration(uint32_t acceleration);
+    // So a routine that overrides the motion parameters for its own moves (chute
+    // homing) can put back what the host configured and still believes is set.
+    uint32_t getAcceleration() { return _accel; }
+    uint32_t getMinSpeed() { return _min_speed; }
+    uint32_t getMaxSpeed() { return _max_speed; }
     bool moveSteps(int32_t distance);
     bool moveAtSpeed(int32_t speed);
     // Oscillate +-amplitude microsteps for `cycles` full back-and-forths to

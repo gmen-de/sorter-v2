@@ -28,10 +28,13 @@ from bin_contents import (
 )
 from bin_layout_store import (
     get_bin_categories,
+    get_bin_part_patterns,
+    chute_correction_key,
     get_chute_bin_corrections,
     get_exit_bin,
     get_not_in_inventory_bins,
     set_bin_categories,
+    set_bin_part_patterns,
     set_chute_bin_correction,
     set_exit_bin,
     set_not_in_inventory_bins,
@@ -48,6 +51,9 @@ from irl.bin_layout import (
     extractNotInInventory,
     applyNotInInventory,
     notInInventoryMatchesLayout,
+    extractPartPatterns,
+    applyPartPatterns,
+    layoutMatchesPartPatterns,
 )
 from server import shared_state
 from server.routers.chute import _chute_move, _chute_settings_from_config
@@ -124,6 +130,15 @@ class AssignBinCategoriesPayload(BaseModel):
     category_ids: List[str] = []
 
 
+class AssignBinPartPatternsPayload(BaseModel):
+    layer_index: int
+    section_index: int
+    bin_index: int
+    # Rebrickable part ids, each a bare id ("3003") or a "*"-suffixed prefix
+    # ("3003*"); see partPatternMatches().
+    part_patterns: List[str] = []
+
+
 class NotInInventoryModePayload(BinScopePayload):
     # scope "bin" | "layer" | "all"; enabled toggles not-in-inventory mode.
     enabled: bool = True
@@ -194,6 +209,31 @@ def _apply_and_persist_bin_categories(categories: list[list[list[list[str]]]]) -
     set_bin_categories(categories)
 
 
+def _current_bin_part_patterns() -> list[list[list[list[str]]]]:
+    runtime_layout = _runtime_distribution_layout()
+    if runtime_layout is not None:
+        return extractPartPatterns(runtime_layout)
+
+    saved = get_bin_part_patterns()
+    if saved is not None:
+        layout_config = getBinLayout()
+        reference_layout = mkLayoutFromConfig(layout_config)
+        if layoutMatchesPartPatterns(reference_layout, saved):
+            return saved
+
+    return _empty_categories_from_config()
+
+
+def _apply_and_persist_bin_part_patterns(patterns: list[list[list[list[str]]]]) -> None:
+    runtime_layout = _runtime_distribution_layout()
+    if runtime_layout is not None and layoutMatchesPartPatterns(runtime_layout, patterns):
+        applyPartPatterns(runtime_layout, patterns)
+        set_bin_part_patterns(extractPartPatterns(runtime_layout))
+        return
+
+    set_bin_part_patterns(patterns)
+
+
 def _empty_not_in_inventory_from_config() -> list[list[list[bool]]]:
     layout_config = getBinLayout()
     return [
@@ -258,6 +298,56 @@ def set_not_in_inventory_mode(
     return {"ok": True, "scope": scope, "enabled": enabled, "not_in_inventory_bin_count": total}
 
 
+def assignable_bins(*, not_in_inventory: bool, skip_pinned: bool = False) -> list[tuple[int, int, int]]:
+    """The bins a category may be given, as (layer, section, bin): every bin of
+    an enabled layer and section in the given not-in-inventory pool, never the
+    exit bin (it is the discard), and with ``skip_pinned`` none that has part
+    ids pinned to it. Bottom layers first (they hold the larger bins), then
+    section and bin order."""
+    flags = _current_not_in_inventory()
+    pins = _current_bin_part_patterns() if skip_pinned else None
+    exit_bin = get_exit_bin()
+    exit_address = (
+        (exit_bin["layer_index"], exit_bin["section_index"], exit_bin["bin_index"])
+        if isinstance(exit_bin, dict)
+        else None
+    )
+    out: list[tuple[int, int, int]] = []
+    for li, layer in enumerate(getBinLayout().layers):
+        if not getattr(layer, "enabled", True):
+            continue
+        section_flags = layer.section_enabled or [True] * len(layer.sections)
+        for si, section in enumerate(layer.sections):
+            if si < len(section_flags) and not section_flags[si]:
+                continue
+            for bi in range(len(section)):
+                if (li, si, bi) == exit_address:
+                    continue
+                if bool(flags[li][si][bi]) != not_in_inventory:
+                    continue
+                if pins is not None and pins[li][si][bi]:
+                    continue
+                out.append((li, si, bi))
+    out.sort(key=lambda t: (-t[0], t[1], t[2]))
+    return out
+
+
+def assign_ranked_categories(category_ids: list[str]) -> list[dict[str, Any]]:
+    """Give the first categories one bin each, most important first, in the
+    order assignable_bins lists them (biggest bins first). The bins left out
+    keep no category; categories past the last bin get none. Which category
+    went where, in order."""
+    targets = assignable_bins(not_in_inventory=False, skip_pinned=True)
+    categories = _current_bin_categories()
+    placed: list[dict[str, Any]] = []
+    for (li, si, bi), category in zip(targets, category_ids):
+        categories[li][si][bi] = [category]
+        placed.append({"category_id": category, "bin": [li, si, bi]})
+    if placed:
+        _apply_and_persist_bin_categories(categories)
+    return placed
+
+
 def auto_assign_bins(*, overlap: bool, window_days: float = 7.0) -> dict[str, Any]:
     # Rank the active profile's categories by how many recently-distributed
     # pieces hit them (re-mapped through the CURRENT profile, since the profile
@@ -284,28 +374,9 @@ def auto_assign_bins(*, overlap: bool, window_days: float = 7.0) -> dict[str, An
             tally[cat] += 1
     ranked = [cat for cat, _ in tally.most_common()]
 
-    flags = _current_not_in_inventory()
     current = _current_bin_categories()
-    layout_config = getBinLayout()
-
-    def _pool_targets(want_nii: bool) -> list[tuple[int, int, int]]:
-        out: list[tuple[int, int, int]] = []
-        for li, layer in enumerate(layout_config.layers):
-            if not getattr(layer, "enabled", True):
-                continue
-            section_flags = layer.section_enabled or [True] * len(layer.sections)
-            for si, section in enumerate(layer.sections):
-                if si < len(section_flags) and not section_flags[si]:
-                    continue
-                for bi in range(len(section)):
-                    if bool(flags[li][si][bi]) == want_nii:
-                        out.append((li, si, bi))
-        # Bottom layers first (they hold the larger bins), then section/bin order.
-        out.sort(key=lambda t: (-t[0], t[1], t[2]))
-        return out
-
-    normal_targets = _pool_targets(False)
-    nii_targets = _pool_targets(True)
+    normal_targets = assignable_bins(not_in_inventory=False)
+    nii_targets = assignable_bins(not_in_inventory=True)
 
     new_cats = [[[list(b) for b in sec] for sec in layer] for layer in current]
     for li, si, bi in normal_targets + nii_targets:
@@ -490,6 +561,58 @@ def assign_bin_categories(
     }
 
 
+def assign_bin_part_patterns(
+    *,
+    layer_index: int,
+    section_index: int,
+    bin_index: int,
+    part_patterns: list[str],
+) -> dict[str, Any]:
+    patterns = _current_bin_part_patterns()
+
+    if layer_index < 0 or layer_index >= len(patterns):
+        raise HTTPException(status_code=400, detail="Invalid layer index.")
+    if section_index < 0 or section_index >= len(patterns[layer_index]):
+        raise HTTPException(status_code=400, detail="Invalid section index.")
+    if bin_index < 0 or bin_index >= len(patterns[layer_index][section_index]):
+        raise HTTPException(status_code=400, detail="Invalid bin index.")
+
+    cleaned: list[str] = []
+    for pattern in part_patterns:
+        if not isinstance(pattern, str):
+            raise HTTPException(status_code=400, detail="part_patterns must be strings.")
+        pattern = pattern.strip()
+        if not pattern or pattern in cleaned:
+            continue
+        if pattern == "*" or pattern.rstrip("*") == "":
+            raise HTTPException(status_code=400, detail="A part pattern needs an id before the *.")
+        cleaned.append(pattern)
+
+    # A pattern lives in exactly one bin, same as a category: assigning it here
+    # moves it out of whatever bin it was pinned to before.
+    target = (layer_index, section_index, bin_index)
+    for li, layer in enumerate(patterns):
+        for si, section in enumerate(layer):
+            for bi, existing in enumerate(section):
+                if (li, si, bi) == target or not existing:
+                    continue
+                section[bi] = [p for p in existing if p not in cleaned]
+
+    patterns[layer_index][section_index][bin_index] = cleaned
+    _apply_and_persist_bin_part_patterns(patterns)
+    return {
+        "ok": True,
+        "layer_index": layer_index,
+        "section_index": section_index,
+        "bin_index": bin_index,
+        "part_patterns": cleaned,
+        "message": (
+            f"Pinned {len(cleaned)} part pattern{'' if len(cleaned) == 1 else 's'} "
+            f"to bin {bin_index + 1} on layer {layer_index + 1}."
+        ),
+    }
+
+
 def clear_bin_contents(
     *,
     scope: str,
@@ -531,13 +654,14 @@ def clear_bin_contents(
     if bin_index is None or bin_index < 0 or bin_index >= len(categories[layer_index][section_index]):
         raise HTTPException(status_code=400, detail="Invalid bin index.")
 
-    inventory_number = _print_bin_inventory(layer_index, section_index, bin_index)
+    inventory_number, inventory_printed = _book_bin_inventory(layer_index, section_index, bin_index)
     cleared = clear_current_session_bins(
         scope=scope,
         layer_index=layer_index,
         section_index=section_index,
         bin_index=bin_index,
         bin_categories=categories,
+        zip_name=inventory_number,
     )
     _clear_runtime_bin_contents(
         scope=scope,
@@ -553,20 +677,26 @@ def clear_bin_contents(
         "bin_index": bin_index,
         "cleared_bins": int(cleared.get("cleared_bins", 0)),
         "inventory_number": inventory_number,
+        "inventory_printed": inventory_printed,
         "message": f"Emptied bin {bin_index + 1} on layer {layer_index + 1} without changing its assignment."
-        + (f" Printed its inventory as {inventory_number}." if inventory_number else ""),
+        + (
+            f" Its parts are {inventory_number} now"
+            + (" (inventory printed)." if inventory_printed else " (no receipt printed: the receipt printer is off).")
+            if inventory_number
+            else ""
+        ),
     }
 
 
-def _print_bin_inventory(layer_index: int, section_index: int, bin_index: int) -> str | None:
-    """The bin's inventory on the receipt printer, before it's emptied, when
-    that's turned on. A failed print stops the emptying, so no bin's contents
-    are lost unprinted."""
+def _book_bin_inventory(layer_index: int, section_index: int, bin_index: int) -> tuple[str | None, bool]:
+    """The emptied bin's inventory number, (number, printed). The inventory
+    prints on the receipt printer when that's turned on; with it off the
+    number is still given out, so StudSphere gets the bag all the same. A
+    failed print stops the emptying, so no bin's contents are lost unprinted.
+    (None, False) for a bin with nothing in it."""
     import receipt_printer
 
     settings = receipt_printer.getSettings()
-    if not (settings["enabled"] and settings["bin_inventory_on_empty"]):
-        return None
     items: list[dict[str, Any]] = []
     for entry in get_bin_contents().get("bins") or []:
         if (entry.get("layer_index"), entry.get("section_index"), entry.get("bin_index")) == (
@@ -577,12 +707,12 @@ def _print_bin_inventory(layer_index: int, section_index: int, bin_index: int) -
             items = list(entry.get("items") or [])
             break
     try:
-        return receipt_printer.printBinInventory(layer_index, section_index, bin_index, items, settings)
+        return receipt_printer.bookBinInventory(layer_index, section_index, bin_index, items, settings)
     except receipt_printer.PrinterError as exc:
         raise HTTPException(
             status_code=502,
             detail=f"The bin wasn't emptied, because its inventory didn't print: {exc} "
-            "To empty it without printing, turn off the inventory print in Settings > Receipt printer.",
+            "To empty it without printing, turn off the receipt printer in Settings > Receipt printer.",
         ) from exc
 
 
@@ -600,6 +730,7 @@ def get_bins_layout() -> Dict[str, Any]:
     layers_out = []
     for layer_idx, layer in enumerate(layout_config.layers):
         sections = layer.sections
+        layer_bin_count = sum(len(section_bins) for section_bins in sections)
         bins_flat = []
         global_bin = 0
         for section_idx, section_bins in enumerate(sections):
@@ -615,7 +746,7 @@ def get_bins_layout() -> Dict[str, Any]:
                     "angle": round(angle, 2),
                     # encoder_native mode only — see chute.py's getBinCorrection().
                     "chute_correction_usteps": chute_corrections.get(
-                        f"{layer_idx}:{section_idx}:{bin_idx}", 0
+                        chute_correction_key(layer_bin_count, section_idx, bin_idx), 0
                     ),
                 })
                 global_bin += 1
@@ -703,8 +834,20 @@ def get_bins_layout() -> Dict[str, Any]:
             except (IndexError, TypeError):
                 bin_out["not_in_inventory"] = False
 
+    # Overlay manually pinned part patterns.
+    part_patterns = _current_bin_part_patterns()
+    for layer_out in layers_out:
+        li = layer_out["layer_index"]
+        for bin_out in layer_out["bins"]:
+            si = bin_out["section_index"]
+            bi = bin_out["bin_index"]
+            try:
+                bin_out["part_patterns"] = list(part_patterns[li][si][bi])
+            except (IndexError, TypeError):
+                bin_out["part_patterns"] = []
+
     # Overlay the operator-configured EXIT bin, if any (see
-    # positioning.py's _exitBinAddress() for what it's for).
+    # subsystems/distribution/exit_bin.py for what it's for).
     exit_bin = get_exit_bin()
     for layer_out in layers_out:
         li = layer_out["layer_index"]
@@ -806,7 +949,7 @@ class ChuteBinCorrectionPayload(BaseModel):
 
 class ExitBinPayload(BaseModel):
     # layer_index None clears the override, going back to the open-bottom
-    # passthrough (see positioning.py's _exitBinAddress()).
+    # passthrough (see subsystems/distribution/exit_bin.py).
     layer_index: Optional[int] = None
     section_index: int = 0
     bin_index: int = 0
@@ -817,8 +960,14 @@ def set_chute_bin_correction_route(payload: ChuteBinCorrectionPayload) -> Dict[s
     """Per-bin chute fine-tune correction, in microsteps - encoder_native mode
     only (see chute.py's getBinCorrection()/TARGET_BIN's correction_usteps).
     None clears the override back to 0."""
+    layers = getBinLayout().layers
+    if payload.layer_index < 0 or payload.layer_index >= len(layers):
+        raise HTTPException(status_code=400, detail=f"Invalid layer index {payload.layer_index}.")
     set_chute_bin_correction(
-        payload.layer_index, payload.section_index, payload.bin_index, payload.correction_usteps
+        sum(len(section_bins) for section_bins in layers[payload.layer_index].sections),
+        payload.section_index,
+        payload.bin_index,
+        payload.correction_usteps,
     )
     return {
         "ok": True,
@@ -837,7 +986,7 @@ def set_exit_bin_route(payload: ExitBinPayload) -> Dict[str, Any]:
     bottom tray left for an unrouted piece (no matching bin, oversize, a
     double-feed bucket-hold, ...) to fall through; this gives positioning.py
     a real bin to route those to instead. See positioning.py's
-    _exitBinAddress()/_passthrough()."""
+    subsystems/distribution/exit_bin.py."""
     set_exit_bin(payload.layer_index, payload.section_index, payload.bin_index)
     return {"ok": True, "exit_bin": get_exit_bin()}
 
@@ -946,6 +1095,16 @@ def assign_bins_categories(payload: AssignBinCategoriesPayload) -> Dict[str, Any
     )
 
 
+@router.post("/api/bins/parts/assign")
+def assign_bins_part_patterns(payload: AssignBinPartPatternsPayload) -> Dict[str, Any]:
+    return assign_bin_part_patterns(
+        layer_index=payload.layer_index,
+        section_index=payload.section_index,
+        bin_index=payload.bin_index,
+        part_patterns=payload.part_patterns,
+    )
+
+
 @router.post("/api/bins/auto-assign")
 def auto_assign_bins_route(payload: AutoAssignBinsPayload) -> Dict[str, Any]:
     return auto_assign_bins(overlap=payload.overlap, window_days=payload.window_days)
@@ -960,6 +1119,33 @@ def set_bins_not_in_inventory(payload: NotInInventoryModePayload) -> Dict[str, A
         bin_index=payload.bin_index,
         enabled=payload.enabled,
     )
+
+
+class RestoreBinPayload(BaseModel):
+    layer_index: int
+    section_index: int
+    bin_index: int
+
+
+@router.post("/api/bins/contents/restore")
+def restore_bin_contents(payload: RestoreBinPayload) -> Dict[str, Any]:
+    """Takes back a bin's last emptying (the Empty button): what it held goes
+    back in, and StudSphere's stock for the bin is set to it again."""
+    from bin_contents import restore_last_bin_clear
+
+    try:
+        result = restore_last_bin_clear(
+            layer_index=payload.layer_index, section_index=payload.section_index, bin_index=payload.bin_index
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        **result,
+        "message": (
+            f"Took back the emptying of bin {payload.bin_index + 1} (section {payload.section_index + 1}, "
+            f"layer {payload.layer_index + 1}): {result['restored_pieces']} pieces are in it again."
+        ),
+    }
 
 
 @router.post("/api/bins/contents/clear")
