@@ -471,14 +471,25 @@ def buildBinInventory(
     items: list[dict[str, Any]],
     part_names: dict[str, str],
     date: datetime.date,
+    category_names: list[str] | None = None,
 ) -> bytes:
     """The number big, bold and centred; the bin and the date; then each part
-    type in normal type with a rule under it, and its colors in small type."""
+    type in normal type with a rule under it, and its colors in small type.
+    With ``category_names`` (a bin that collects a category, not a single part)
+    only the category and the piece count are printed: the full list of a
+    category bin would make the receipt far too long."""
     r = Receipt(settings).header()
     big = 3
     r.align("center").bold(True).size(big, big).text(number, columns=r.columns // big)
     r.size().bold(False).align("left").blank()
     r.bold(True).row(label, date.strftime("%d.%m.%Y")).bold(False)
+    if category_names:
+        r.font("a").blank()
+        for name in category_names:
+            r.bold(True).text(name).bold(False)
+        r.rule()
+        r.text(f"{sum(int(i.get('count') or 0) for i in items)} pieces")
+        return r.finish()
     for part, total, colors in groupBinItems(items):
         r.font("a").blank()
         r.bold(True).text(f"{total}x {part} {part_names.get(part, '')}".rstrip()).bold(False)
@@ -498,6 +509,7 @@ def bookBinInventory(
     bin_index: int,
     items: list[dict[str, Any]],
     settings: dict[str, Any] | None = None,
+    category_names: list[str] | None = None,
 ) -> tuple[str | None, bool]:
     """Gives an emptied bin's parts their inventory number (ZIP0004), and
     prints the inventory when the printer and the inventory print are both on.
@@ -516,7 +528,11 @@ def bookBinInventory(
         sequence = local_state.get_bin_inventory_next_number()
         number = inventoryNumber(settings["bin_inventory_prefix"], sequence)
         if prints:
-            names = piece_records.partNames([str(i.get("part_id") or "") for i in items])
+            names = (
+                {}
+                if category_names
+                else piece_records.partNames([str(i.get("part_id") or "") for i in items])
+            )
             data = buildBinInventory(
                 settings,
                 number=number,
@@ -524,6 +540,7 @@ def bookBinInventory(
                 items=items,
                 part_names=names,
                 date=datetime.date.today(),
+                category_names=category_names,
             )
             _send(settings, data)
         local_state.set_bin_inventory_next_number(sequence + 1)

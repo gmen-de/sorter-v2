@@ -110,6 +110,24 @@ def test_bin_inventory_layout(settings):
     assert rp.inventoryNumber("", 12) == "0012"
 
 
+def test_category_bin_inventory_prints_only_the_category(settings):
+    import datetime
+
+    settings["columns"] = 42
+    data = rp.buildBinInventory(
+        settings,
+        number="ZIP0008",
+        label=rp.binLabel(0, 0, 0),
+        items=ITEMS,
+        part_names={},
+        date=datetime.date(2026, 11, 26),
+        category_names=["Bricks 2x4"],
+    )
+    total = sum(int(i["count"]) for i in ITEMS)
+    assert b"ZIP0008" in data and b"Bricks 2x4" in data and f"{total} pieces".encode() in data
+    assert b"3070" not in data and b"Trans-Red" not in data
+
+
 def test_print_bin_inventory_counts_only_on_success(monkeypatch, settings):
     import local_state
     import piece_records
