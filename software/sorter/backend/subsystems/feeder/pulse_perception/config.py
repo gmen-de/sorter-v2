@@ -50,6 +50,17 @@ class PulsePerceptionConfig:
     # opening: it shakes the lead loose instead (exit_step.py). 0 = off.
     ch2_exit_next_clear_deg: float = 2.0
     ch3_exit_next_clear_deg: float = 0.0
+    # An exit push carries the lead piece only this far past the point where it
+    # drops (it falls with its center about 5 deg beyond the opening's near
+    # edge), not the whole exit_move_max_deg: what the push still has left once
+    # the lead has fallen carries the piece behind it toward the opening, and
+    # that is how a second piece follows the first onto the next channel.
+    # 0 = off (push as far as exit_move_max_deg allows).
+    ch2_exit_overshoot_deg: float = 0.0
+    ch3_exit_overshoot_deg: float = 8.0
+    # Stop C2's / C3's exit move the moment the piece it pushes is confirmed
+    # fallen, instead of letting it run to its end.
+    exit_stop_on_fall: bool = True
     # The arc of each channel's ring that its camera cannot see (sections,
     # start -> end in the travel direction; equal = none). A piece that
     # vanishes where it starts is expected where it ends, and the channel keeps
@@ -143,6 +154,9 @@ FIELD_META: list[dict] = [
     {"section": "Exit pulse", "key": "exit_move_margin_deg", "label": "Room kept for the next piece (output deg)", "type": "float", "default": _DEFAULTS.exit_move_margin_deg, "description": "A longer exit move stops this far before the next piece's front edge would reach the exit."},
     {"section": "Exit pulse", "key": "ch2_exit_next_clear_deg", "label": "C2: keep the next piece back (deg)", "type": "float", "default": _DEFAULTS.ch2_exit_next_clear_deg, "description": "While the piece at C2's exit is in the opening, C2 never turns so far that the next piece's center comes within this many degrees of the opening: it shakes the piece at the exit loose instead (back a little, then forward as far), so the two do not fall together. 0 = off: the next piece is pushed in after it."},
     {"section": "Exit pulse", "key": "ch3_exit_next_clear_deg", "label": "C3: keep the next piece back (deg)", "type": "float", "default": _DEFAULTS.ch3_exit_next_clear_deg, "description": "The same for C3's exit onto the classification channel. 0 = off."},
+    {"section": "Exit pulse", "key": "ch2_exit_overshoot_deg", "label": "C2: push the lead this far past its drop (deg)", "type": "float", "default": _DEFAULTS.ch2_exit_overshoot_deg, "description": "An exit push moves the lead piece only this far past where it drops, instead of the whole longest exit move, so nothing is left of the push to carry the next piece after it. 0 = off."},
+    {"section": "Exit pulse", "key": "ch3_exit_overshoot_deg", "label": "C3: push the lead this far past its drop (deg)", "type": "float", "default": _DEFAULTS.ch3_exit_overshoot_deg, "description": "The same for C3's exit onto the classification channel: a push carries the lead only this far past where it drops. 0 = off."},
+    {"section": "Exit pulse", "key": "exit_stop_on_fall", "label": "Stop the exit move when the piece has fallen", "type": "bool", "default": _DEFAULTS.exit_stop_on_fall, "description": "When the piece C2 or C3 is pushing off is confirmed fallen, the exit move in progress is stopped at once instead of running to its end, so it does not carry the next piece along."},
     {"section": "Out of view", "key": "ch2_blind_arc_start_deg", "label": "C2 unseen arc start (deg)", "type": "float", "default": _DEFAULTS.ch2_blind_arc_start_deg, "description": "Where pieces on C2 go out of the camera's picture, in the channel's zone angles. Equal start and end: C2's camera sees its whole ring."},
     {"section": "Out of view", "key": "ch2_blind_arc_end_deg", "label": "C2 unseen arc end (deg)", "type": "float", "default": _DEFAULTS.ch2_blind_arc_end_deg, "description": "Where pieces on C2 come back into the picture. While a piece is out of view between the two, C2 keeps advancing, never so far it could pass the staging zone unseen."},
     {"section": "Out of view", "key": "ch3_blind_arc_start_deg", "label": "C3 unseen arc start (deg)", "type": "float", "default": _DEFAULTS.ch3_blind_arc_start_deg, "description": "Where pieces on C3 go out of the camera's picture, in the channel's zone angles. Equal start and end: C3's camera sees its whole ring."},
