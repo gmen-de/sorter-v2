@@ -300,6 +300,7 @@ class PulsePerceptionFeeding(BaseState):
                 self._on_ch3_dispense()
                 self._noteFall(3, gate3)
                 self._exitTrace(3).noteFall(gate3.fell_track_id, time.time())
+                self._stopOnFall(3, self.irl.c_channel_3_rotor_stepper, cfg)
             classification_ready = self._classification_ready(cfg)
             gate3_open = gate3.exitAllowed(now_mono)
             self._exitTrace(3).observe(
@@ -335,6 +336,7 @@ class PulsePerceptionFeeding(BaseState):
             if gate2.observe(c2, now_mono):
                 self._noteFall(2, gate2)
                 self._exitTrace(2).noteFall(gate2.fell_track_id, time.time())
+                self._stopOnFall(2, self.irl.c_channel_2_rotor_stepper, cfg)
             c3_drop_clear = not c3.in_drop
             gate2_open = gate2.exitAllowed(now_mono)
             c3_has_room = self._hasRoom(3, c3, cfg.ch3_max_pieces)
@@ -617,6 +619,12 @@ class PulsePerceptionFeeding(BaseState):
             lead = pieces[0] if pieces else None
             if step.kind == "shake":
                 self._shake_owed[channel] = step.deg
+            exit_push = self.__dict__.setdefault("_exit_push", {})
+            if step.kind == "push":
+                end = self._moved_until.get(channel, 0.0)
+                exit_push[channel] = (end - self._moveSeconds(step.deg, channel, cfg), end, step.deg)
+            else:
+                exit_push.pop(channel, None)
             if step.kind != "push" or step.why:
                 self._noteExitStep(channel, lead, pieces[1] if len(pieces) > 1 else None, step)
             if channel in (2, 3):
@@ -626,6 +634,42 @@ class PulsePerceptionFeeding(BaseState):
             if channel in self._gates:
                 self._gates[channel].notePush(lead)
         # IDLE / FREEZE: no move.
+
+    def _moveSeconds(self, output_deg: float, channel: int, cfg: PulsePerceptionConfig) -> float:
+        """Rough duration of a move, for working out how far a stopped one got."""
+        try:
+            stepper = self._rotor(channel)
+            motor_deg = abs(output_deg) * CHANNEL_OUTPUT_GEAR_RATIO
+            return max(0.0, stepper.estimateMoveDegreesMs(motor_deg, max_speed=channelMoveSpeed(cfg, channel)) / 1000.0)
+        except Exception:
+            return 0.0
+
+    def _stopOnFall(self, channel: int, stepper: "StepperMotor", cfg: PulsePerceptionConfig) -> None:
+        """The piece an exit push carries has fallen: stop that push now, so what
+        is left of it does not carry the next piece after it onto the next
+        channel."""
+        if not cfg.exit_stop_on_fall:
+            return
+        push = self.__dict__.setdefault("_exit_push", {}).pop(channel, None)
+        if push is None:
+            return
+        start, end, deg = push
+        now = time.time()
+        if now >= end:
+            return
+        try:
+            if not stepper.move_at_speed(0):
+                return
+        except Exception as exc:
+            self.gc.logger.warning(f"PulsePerception: ch{channel} stop on fall failed: {exc}")
+            return
+        # What the stopped push did not turn is taken off the odometer.
+        done = 1.0 if end <= start else min(1.0, max(0.0, (now - start) / (end - start)))
+        self._odometer[channel] = self._odometer.get(channel, 0.0) - deg * (1.0 - done)
+        self._moved_until[channel] = now
+        self.shared.feeder_moving_until[channel] = time.monotonic()
+        self._busy_until[stepper._name] = time.monotonic() + max(0, cfg.exit_pulse_pause_ms) / 1000.0
+        self.gc.logger.debug(f"PulsePerception: ch{channel} exit push stopped on fall ({done:.0%} done)")
 
     def _exitStep(self, channel: int, state, cfg: PulsePerceptionConfig) -> ExitStep | None:
         """The exit's next move: a push, or with the lead in the opening and the
@@ -712,7 +756,17 @@ class PulsePerceptionFeeding(BaseState):
     def _exitMoveDeg(self, channel: int, state, cfg: PulsePerceptionConfig) -> float:
         """One exit move: as far as it takes to drop the lead piece, up to
         exit_move_max_deg, but never so far that a piece behind it reaches the
-        exit. With a piece close behind, that is the small exit pulse."""
+        exit, and no further than ``chN_exit_overshoot_deg`` past where the lead
+        drops. With a piece close behind, that is the small exit pulse."""
+        small = cfg.exit_pulse_output_deg
+        deg = self._exitMoveReach(channel, state, cfg)
+        over = float(getattr(cfg, f"ch{channel}_exit_overshoot_deg", 0.0) or 0.0)
+        pieces = getattr(state, "pieces", ())
+        if over > 0 and pieces:
+            deg = min(deg, max(small, float(pieces[0].com_forward_to_exit_deg) + over))
+        return deg
+
+    def _exitMoveReach(self, channel: int, state, cfg: PulsePerceptionConfig) -> float:
         small = cfg.exit_pulse_output_deg
         if cfg.exit_move_max_deg <= small:
             return small
