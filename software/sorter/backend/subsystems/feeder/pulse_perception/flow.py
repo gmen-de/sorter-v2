@@ -240,6 +240,8 @@ class PulsePerceptionFeeding(BaseState):
 
     def step(self) -> None:
         cfg = self._cfg()
+        c3_action = None
+        c3_fell = False
 
         # The feeder runs while the chute moves: nothing it does puts a piece
         # in the chute. The classification channel ejects only once the chute
@@ -296,7 +298,8 @@ class PulsePerceptionFeeding(BaseState):
             # hand-off: once a piece falls, C3 pushes nothing more off for a
             # while, so C4 sees it before the next one can follow.
             gate3 = self._gate(3, cfg)
-            if gate3.observe(c3, now_mono):
+            c3_fell = gate3.observe(c3, now_mono)
+            if c3_fell:
                 self._on_ch3_dispense()
                 self._noteFall(3, gate3)
                 self._exitTrace(3).noteFall(gate3.fell_track_id, time.time())
@@ -322,6 +325,7 @@ class PulsePerceptionFeeding(BaseState):
                     else "waiting_for_handoff_gate" if not gate3_open else None
                 ),
             )
+            c3_action = action
             self._apply_action(
                 "ch3", 3, action, self.irl.c_channel_3_rotor_stepper, c3, cfg, hidden_cap
             )
@@ -363,6 +367,7 @@ class PulsePerceptionFeeding(BaseState):
             self._apply_action(
                 "ch2", 2, action, self.irl.c_channel_2_rotor_stepper, c2, cfg, hidden_cap
             )
+            self._unhangFromC3(c2, c3_drop_clear, c3_action, c3_fell, now_mono, cfg)
         else:
             self._publishChannelStatus(2, None, None, disabled=True)
 
@@ -387,6 +392,47 @@ class PulsePerceptionFeeding(BaseState):
                     cfg,
                 ):
                     self._feedTrace().notePulse(cfg.ch1_pulse_output_deg, worst_case)
+
+    def _unhangFromC3(self, c2, c3_drop_clear: bool, c3_action, c3_fell: bool, now: float, cfg: PulsePerceptionConfig) -> None:
+        """A piece hanging off C2's exit over C3's drop zone holds C2 back (C3's
+        drop zone never clears) while C3 turns under a piece that is not on it.
+        Once C2 has waited for C3's drop zone this long with C3 advancing and
+        letting nothing fall, C2 turns forward to drop the piece."""
+        from perception.cascade import Action
+
+        state = self.__dict__.setdefault("_unhang", {"since": None, "tries": 0, "last": 0.0})
+        stuck = (
+            cfg.c2_unhang_after_s > 0
+            and not c3_drop_clear
+            and int(getattr(c2, "n_pieces", 0) or 0) > 0
+            and c3_action == Action.ADVANCE
+            and not c3_fell
+        )
+        if not stuck:
+            state.update(since=None, tries=0, last=0.0)
+            return
+        if state["since"] is None:
+            state["since"] = now
+            return
+        if state["tries"] >= cfg.c2_unhang_tries:
+            return
+        waited = now - state["since"]
+        if waited < cfg.c2_unhang_after_s or now - state["last"] < cfg.c2_unhang_retry_s:
+            return
+        stepper = self.irl.c_channel_2_rotor_stepper
+        if self._busy(stepper):
+            return
+        if self._move("ch2_unhang", 2, stepper, cfg.c2_unhang_deg, cfg.exit_pulse_pause_ms, cfg, enforce_min=False):
+            state["tries"] += 1
+            state["last"] = now
+            pieces = getattr(c2, "pieces", ())
+            if pieces and 2 in self._gates:
+                self._gates[2].notePush(pieces[0])
+            self.gc.logger.warning(
+                f"PulsePerception: C2 waited {waited:.0f}s for C3's drop zone while C3 kept advancing; "
+                f"turned C2 {cfg.c2_unhang_deg:.0f} deg forward to drop a hanging piece "
+                f"(try {state['tries']}/{cfg.c2_unhang_tries})"
+            )
 
     def _publishChannelStatus(
         self,

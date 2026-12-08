@@ -95,6 +95,15 @@ class PulsePerceptionConfig:
     ch3_busy_standoff_deg: float = 0.0
     ch2_max_pieces: int = 0
     ch3_max_pieces: int = 0
+    # A piece that hangs off C2's exit over C3's drop zone keeps that zone
+    # occupied: C2 waits for it to clear and C3 keeps turning under a piece that
+    # is not on it. When C2 has waited this long for C3's drop zone while C3 kept
+    # advancing and let nothing fall, C2 turns c2_unhang_deg forward to drop the
+    # piece, up to c2_unhang_tries times, c2_unhang_retry_s apart. 0 = off.
+    c2_unhang_after_s: float = 15.0
+    c2_unhang_deg: float = 20.0
+    c2_unhang_retry_s: float = 8.0
+    c2_unhang_tries: int = 3
     # Hand-off: once the piece a channel is pushing off has fallen (its track id
     # stays gone this long), the exit pushes nothing for the hold. Stops a second
     # exit pulse from pushing the piece behind it off before the next channel's
@@ -170,6 +179,10 @@ FIELD_META: list[dict] = [
     {"section": "Channels", "key": "gate_ch3_on_classification_ready", "label": "Gate C3 on classification ready", "type": "bool", "default": _DEFAULTS.gate_ch3_on_classification_ready, "description": "Hold C3 from pushing a piece into the classification channel (C4) until C4 reports it is ready to accept one. Prevents two pieces landing in the same spot."},
     {"section": "Hand-off", "key": "ch3_max_pieces", "label": "Most pieces on C3", "type": "int", "default": _DEFAULTS.ch3_max_pieces, "description": "C2 hands C3 no new piece while C3 holds this many. Crowded pieces on C3 sit touching, and C3's exit then drops two at once onto the classification channel. 0 = no limit."},
     {"section": "Hand-off", "key": "ch2_max_pieces", "label": "Most pieces on C2", "type": "int", "default": _DEFAULTS.ch2_max_pieces, "description": "C1 adds nothing to C2 while C2 holds this many, so a heavy pour from the hopper does not flood C2 and pack C3 behind it. 0 = no limit."},
+    {"section": "Hand-off", "key": "c2_unhang_after_s", "label": "C2: drop a hanging piece after waiting (s)", "type": "float", "default": _DEFAULTS.c2_unhang_after_s, "description": "A piece hanging off C2's exit over C3's drop zone keeps that zone occupied, so C2 waits and C3 turns under a piece that is not on it. After C2 has waited this long for C3's drop zone while C3 kept advancing and let nothing fall, C2 turns forward to drop it. 0 = off."},
+    {"section": "Hand-off", "key": "c2_unhang_deg", "label": "C2: turn to drop a hanging piece (output deg)", "type": "float", "default": _DEFAULTS.c2_unhang_deg, "description": "How far C2 turns forward to drop a piece hanging over C3's drop zone."},
+    {"section": "Hand-off", "key": "c2_unhang_retry_s", "label": "C2: wait between those turns (s)", "type": "float", "default": _DEFAULTS.c2_unhang_retry_s, "description": "How long C2 waits after such a turn before trying again, if the piece still hangs."},
+    {"section": "Hand-off", "key": "c2_unhang_tries", "label": "C2: most of those turns per hang", "type": "int", "default": _DEFAULTS.c2_unhang_tries, "description": "How many times C2 turns forward to drop one hanging piece before it leaves it alone."},
     {"section": "Hand-off", "key": "ch3_busy_standoff_deg", "label": "C3 stand-off while C4 is busy (output deg)", "type": "float", "default": _DEFAULTS.ch3_busy_standoff_deg, "description": "While the classification channel is turning or has a piece in its drop zone, C3 advances its lead piece only to this far short of the exit, so nothing waits at the lip to fall onto C4 mid-turn. 0 = advance right up to the exit edge."},
     {"section": "Hand-off", "key": "dispense_vanish_confirm_ms", "label": "Fallen after gone for (ms)", "type": "int", "default": _DEFAULTS.dispense_vanish_confirm_ms, "description": "The piece being pushed off the exit counts as fallen once the camera has not seen it for this long. Longer ignores detector blinks; shorter reacts sooner."},
     {"section": "Hand-off", "key": "dispense_hold_ms", "label": "Hold after a piece falls (ms)", "type": "int", "default": _DEFAULTS.dispense_hold_ms, "description": "After the piece being pushed off falls, the exit pushes nothing for this long, so the next channel sees it before another piece can follow."},
