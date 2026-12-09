@@ -79,6 +79,40 @@ def test_two_pieces_seen_together_are_a_double_feed() -> None:
     assert a.known_object.classification_status == ClassificationStatus.multi_drop_fail
 
 
+def _frame_at(ts: float, *placed: tuple) -> ChannelState:
+    pieces = tuple(
+        PieceObservation(
+            com_forward_to_exit_deg=gap, com_section=0, zone_code=_DROP, sv_bt_track_id=t
+        )
+        for t, gap in placed
+    )
+    return ChannelState(ts=ts, in_drop=True, in_exit=False, n_pieces=len(pieces), pieces=pieces)
+
+
+def _apart_channel(min_apart: float = 45.0) -> TwoPieceClassificationChannel:
+    ch = _channel()
+    ch.ctx.config.multi_feed_min_apart_deg = min_apart
+    return ch
+
+
+def test_two_pieces_far_apart_are_single_drops() -> None:
+    ch = _apart_channel()
+    a, b = _track(ch, 7), _track(ch, 8)
+    a.gap_to_exit, b.gap_to_exit = 100.0, 190.0
+    for ts in (1.0, 1.1, 1.2, 1.3):
+        ch._flagDoubleFeeds(_frame_at(ts, (7, 100.0), (8, 190.0)))
+    assert not a.double_feed and not b.double_feed
+
+
+def test_a_far_piece_does_not_save_two_close_ones() -> None:
+    ch = _apart_channel()
+    a, b, c = _track(ch, 7), _track(ch, 8), _track(ch, 9)
+    a.gap_to_exit, b.gap_to_exit, c.gap_to_exit = 100.0, 120.0, 250.0
+    for ts in (1.0, 1.1, 1.2):
+        ch._flagDoubleFeeds(_frame_at(ts, (7, 100.0), (8, 120.0), (9, 250.0)))
+    assert a.double_feed and b.double_feed and not c.double_feed
+
+
 _PRECISE = 3
 _RED = (1010, 1445, 1355, 1804)
 _GRAY = (1236, 1727, 1475, 1944)

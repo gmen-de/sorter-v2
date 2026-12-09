@@ -1126,6 +1126,24 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             for tp in self._pieces.values()
             if tp.zone == _ZONE_DROP and tp.track_id in seen
         ]
+        # Pieces far apart on the platter are photographed from their own boxes and
+        # leave the drop zone one after the other, so they are no multi-drop: only
+        # pieces with a neighbour closer than multi_feed_min_apart_deg count.
+        min_apart = float(getattr(self.ctx.config, "multi_feed_min_apart_deg", 0.0) or 0.0)
+        if min_apart > 0.0 and len(drop) > 1:
+            drop = [
+                tp
+                for tp in drop
+                if any(
+                    other is not tp
+                    and (
+                        tp.gap_to_exit is None
+                        or other.gap_to_exit is None
+                        or abs(float(tp.gap_to_exit) - float(other.gap_to_exit)) < min_apart
+                    )
+                    for other in drop
+                )
+            ]
         frame_ts = float(getattr(state, "ts", 0.0))
         if frame_ts != self._multi_drop_last_ts:
             self._multi_drop_last_ts = frame_ts
