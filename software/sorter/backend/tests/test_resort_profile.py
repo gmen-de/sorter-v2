@@ -85,7 +85,7 @@ def test_a_resort_of_a_resort_counts_on_from_the_original() -> None:
     assert (original, round_) == ("Main", 2) and name.startswith("Resort 2 of Main")
 
 
-def test_the_biggest_bins_go_to_the_most_pieces_and_never_the_exit_or_a_pinned_bin(monkeypatch) -> None:
+def test_the_biggest_bins_go_to_the_most_pieces_and_never_the_exit(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from server.routers import bins
@@ -101,15 +101,15 @@ def test_the_biggest_bins_go_to_the_most_pieces_and_never_the_exit_or_a_pinned_b
     monkeypatch.setattr(bins, "getBinLayout", lambda: layout)
     monkeypatch.setattr(bins, "get_exit_bin", lambda: {"layer_index": 1, "section_index": 0, "bin_index": 0})
     monkeypatch.setattr(bins, "_current_not_in_inventory", lambda: [[[False, False]], [[False, False, False]]])
-    monkeypatch.setattr(bins, "_current_bin_part_patterns", lambda: [[[[], []]], [[[], ["3003"], []]]])
     monkeypatch.setattr(bins, "_current_bin_categories", lambda: categories)
     monkeypatch.setattr(bins, "_apply_and_persist_bin_categories", lambda c: saved.setdefault("c", c))
 
     placed = bins.assign_ranked_categories(["most", "second", "third", "fourth"])
-    # Bottom layer (1) first, skipping its exit bin (0) and its pinned bin (1).
+    # Bottom layer (1) first, skipping only its exit bin (0).
     assert [(p["category_id"], p["bin"]) for p in placed] == [
-        ("most", [1, 0, 2]),
-        ("second", [0, 0, 0]),
-        ("third", [0, 0, 1]),
+        ("most", [1, 0, 1]),
+        ("second", [1, 0, 2]),
+        ("third", [0, 0, 0]),
+        ("fourth", [0, 0, 1]),
     ]
     assert saved["c"][1][0][0] == []

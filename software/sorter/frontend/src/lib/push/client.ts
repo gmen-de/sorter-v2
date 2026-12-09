@@ -1,7 +1,7 @@
 // This browser's side of push notifications: the service worker, the
 // subscription with the browser's push service, and telling the machine of it.
 
-export type PushEvent = 'incident' | 'bin_full' | 'stopped';
+export type PushEvent = 'incident' | 'bin_full' | 'stopped' | 'feeder_empty';
 
 export type PushStatus = {
 	subscribed: boolean;

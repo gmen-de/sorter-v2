@@ -39,8 +39,14 @@ def test_the_vapid_token_is_signed_by_the_machine_key() -> None:
     key.verify(der, f"{head}.{claims}".encode(), ec.ECDSA(hashes.SHA256()))
 
 
-def _snap(running=False, incident=None, error=None, full=()):
-    return watcher.Snapshot(running=running, incident=incident, hardware_error=error, full_bins=set(full))
+def _snap(running=False, incident=None, error=None, full=(), feeder_ch2=None):
+    return watcher.Snapshot(
+        running=running,
+        incident=incident,
+        hardware_error=error,
+        full_bins=set(full),
+        feeder_ch2_state=feeder_ch2,
+    )
 
 
 def _card(recovery: str | None = None) -> dict:
@@ -101,6 +107,21 @@ def test_only_newly_full_bins_are_told() -> None:
     # Emptied and filled again counts as new.
     d.observe(4, _snap())
     assert len(d.observe(6, _snap(full=[(0, 0, 0)]))) == 1
+
+
+def test_a_hopper_empty_for_5_minutes_is_told_once() -> None:
+    d = watcher.Detector()
+    assert d.observe(0, _snap(feeder_ch2=("empty", 0))) == []
+    assert d.observe(299, _snap(feeder_ch2=("empty", 0))) == []
+    notices = d.observe(300, _snap(feeder_ch2=("empty", 0)))
+    assert [(n.event, n.title) for n in notices] == [("feeder_empty", "Hopper empty")]
+    # Still empty: not told again.
+    assert d.observe(301, _snap(feeder_ch2=("empty", 0))) == []
+    # A piece arrives (state leaves "empty"), then it runs dry again: told again.
+    d.observe(302, _snap(feeder_ch2=("advancing", 302)))
+    d.observe(303, _snap(feeder_ch2=("empty", 303)))
+    assert d.observe(602, _snap(feeder_ch2=("empty", 303))) == []
+    assert len(d.observe(603, _snap(feeder_ch2=("empty", 303)))) == 1
 
 
 @pytest.fixture

@@ -54,12 +54,16 @@ class Procedure:
 
 
 # A piece where pieces land that its own channel does not carry: it most likely
-# still hangs off the channel above. Nudge that one forward, more, then back;
-# shake it; then shake this one and back it up (Spencer, 2026-10-19).
+# still hangs off the channel above. First drop a real batch down from above
+# (its ordinary feed pulse, not a probe nudge) — fresh pieces landing on it
+# often carry it along by weight alone. If that does not work, nudge that one
+# forward, more, then back; shake it; then shake this one and back it up
+# (Spencer, 2026-10-19; the batch drop, 2026-12-09).
 LANDING_HELD = Procedure(
     "landing_held",
     "Free a piece held where pieces land",
     (
+        Move("above", turn_deg=20.0, probe_deg=-6.0),
         Move("above", turn_deg=3.0, probe_deg=-6.0),
         Move("above", turn_deg=6.0, probe_deg=-6.0),
         Move("above", turn_deg=-6.0, probe_deg=-6.0),

@@ -13,7 +13,7 @@
 	import ProgressBar from '$lib/components/ui/ProgressBar.svelte';
 	import Skeleton from '$lib/components/ui/Skeleton.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
-	import { categoryLabel, formatLastSeen, formatRelativeTime, partPatternLabel, pieceTooltip, previewUrl } from './pieces';
+	import { categoryLabel, formatLastSeen, formatRelativeTime, pieceTooltip, previewUrl } from './pieces';
 	import QuantityBadge from './QuantityBadge.svelte';
 	import type { BinContentItem, BinContents, BinInfo, SetMeta, SetProgressSummary } from './types';
 
@@ -64,10 +64,9 @@
 	} = $props();
 
 	const catLabel = $derived(categoryLabel(bin.category_ids));
-	const partLabel = $derived(partPatternLabel(bin.part_patterns));
-	// A bin with no category but a pinned part still has somewhere pieces are
-	// meant to go, so it should not read as "Unassigned" either.
-	const tileLabel = $derived(catLabel || partLabel);
+	const tileLabel = $derived(catLabel);
+	// A bin's own max-pieces override takes precedence over the layer default.
+	const effectiveMaxPieces = $derived(bin.max_pieces ?? maxPiecesPerBin);
 
 	// Server-grouped items: unique part+color(+status) rows carrying `count`,
 	// already sorted count DESC — one thumb per kind, quantity shown as a badge.
@@ -189,20 +188,20 @@
 			</Menu>
 		</div>
 	</div>
-	{#if maxPiecesPerBin && maxPiecesPerBin > 0}
+	{#if effectiveMaxPieces && effectiveMaxPieces > 0}
 		{@const fillCount = contents?.piece_count ?? 0}
-		{@const isFull = fillCount >= maxPiecesPerBin}
-		{@const isNearFull = fillCount / maxPiecesPerBin >= 0.85 && !isFull}
+		{@const isFull = fillCount >= effectiveMaxPieces}
+		{@const isNearFull = fillCount / effectiveMaxPieces >= 0.85 && !isFull}
 		<div class="flex items-center gap-2">
 			<div class="min-w-0 flex-1">
 				<ProgressBar
 					value={fillCount}
-					max={maxPiecesPerBin}
+					max={effectiveMaxPieces}
 					label="Pieces in the bin"
 					tone={isFull ? 'danger' : isNearFull ? 'warning' : 'primary'}
 				/>
 			</div>
-			<span class="num shrink-0 text-xs text-ink-muted">{fillCount} / {maxPiecesPerBin}</span>
+			<span class="num shrink-0 text-xs text-ink-muted">{fillCount} / {effectiveMaxPieces}</span>
 		</div>
 	{/if}
 	<button

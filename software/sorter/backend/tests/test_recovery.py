@@ -67,9 +67,9 @@ def test_it_tries_each_move_in_order_and_stops_once_the_piece_is_free() -> None:
     _until_done(rec, clock)
     assert rec.state == FREED
     assert log == [
+        ("C2", "turn", 20.0), ("C3", "turn", -6.0),
         ("C2", "turn", 3.0), ("C3", "turn", -6.0),
         ("C2", "turn", 6.0), ("C3", "turn", -6.0),
-        ("C2", "turn", -6.0), ("C3", "turn", -6.0),
     ]
 
 
@@ -105,7 +105,7 @@ def test_stop_ends_it_where_it_is() -> None:
     rec.step()
     rec.stop()
     _until_done(rec, clock)
-    assert rec.state == STOPPED and log == [("C2", "turn", 3.0)]
+    assert rec.state == STOPPED and log == [("C2", "turn", 20.0)]
 
 
 def test_a_motor_that_refuses_is_asked_again() -> None:
@@ -113,7 +113,7 @@ def test_a_motor_that_refuses_is_asked_again() -> None:
     rec = _landing(lambda since: True, log, clock)
     rec.motors["above"].refuse = 2
     _until_done(rec, clock)
-    assert log[0] == ("C2", "turn", 3.0) and rec.state == FREED
+    assert log[0] == ("C2", "turn", 20.0) and rec.state == FREED
 
 
 def test_the_classification_channel_turns_the_piece_into_its_exit_and_back_after() -> None:
@@ -132,8 +132,8 @@ def test_progress_says_which_step_and_what_it_does() -> None:
     clock, log = _Clock(), []
     rec = _landing(lambda since: False, log, clock)
     progress = rec.progress()
-    assert (progress["step"], progress["steps"], progress["state"]) == (1, 7, RUNNING)
-    assert progress["doing"] == "Turn C2 forward 3°, then turn C3 back 6° to see if it rides"
+    assert (progress["step"], progress["steps"], progress["state"]) == (1, 8, RUNNING)
+    assert progress["doing"] == "Turn C2 forward 20°, then turn C3 back 6° to see if it rides"
 
 
 class _Stats:
@@ -192,6 +192,21 @@ def test_when_it_gives_up_the_card_asks_the_operator(held_incident) -> None:
     assert card["recovery"]["state"] == GAVE_UP
     assert card["actions"] == [{"key": "done", "label": "Done"}]
     assert "where pieces land on C3" in card["todo"]
+
+
+def test_when_giving_up_is_itself_the_fix_the_incident_closes_on_its_own(held_incident) -> None:
+    gc, clock = held_incident
+    motors = {"this": _Motor("C3", []), "above": _Motor("C2", [])}
+    recovery.start(
+        gc, "landing_held", kind="piece_held", motors=motors, judge=lambda since: False,
+        auto_resolve_on_give_up=True,
+    )
+    for _ in range(4000):
+        recovery.step(gc)
+        clock.t += 0.05
+        if not recovery.running():
+            break
+    assert gc.runtime_stats.active is None and gc.runtime_stats.resolved_by == "auto"
 
 
 def test_done_stops_it(held_incident) -> None:

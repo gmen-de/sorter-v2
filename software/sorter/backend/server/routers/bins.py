@@ -28,13 +28,13 @@ from bin_contents import (
 )
 from bin_layout_store import (
     get_bin_categories,
-    get_bin_part_patterns,
+    get_bin_max_pieces,
     chute_correction_key,
     get_chute_bin_corrections,
     get_exit_bin,
     get_not_in_inventory_bins,
     set_bin_categories,
-    set_bin_part_patterns,
+    set_bin_max_pieces,
     set_chute_bin_correction,
     set_exit_bin,
     set_not_in_inventory_bins,
@@ -51,9 +51,9 @@ from irl.bin_layout import (
     extractNotInInventory,
     applyNotInInventory,
     notInInventoryMatchesLayout,
-    extractPartPatterns,
-    applyPartPatterns,
-    layoutMatchesPartPatterns,
+    extractBinMaxPieces,
+    applyBinMaxPieces,
+    layoutMatchesBinMaxPieces,
 )
 from server import shared_state
 from server.routers.chute import _chute_move, _chute_settings_from_config
@@ -130,13 +130,12 @@ class AssignBinCategoriesPayload(BaseModel):
     category_ids: List[str] = []
 
 
-class AssignBinPartPatternsPayload(BaseModel):
+class AssignBinMaxPiecesPayload(BaseModel):
     layer_index: int
     section_index: int
     bin_index: int
-    # Rebrickable part ids, each a bare id ("3003") or a "*"-suffixed prefix
-    # ("3003*"); see partPatternMatches().
-    part_patterns: List[str] = []
+    # None clears the override and falls back to the layer's max_pieces_per_bin.
+    max_pieces: Optional[int] = None
 
 
 class NotInInventoryModePayload(BinScopePayload):
@@ -209,29 +208,37 @@ def _apply_and_persist_bin_categories(categories: list[list[list[list[str]]]]) -
     set_bin_categories(categories)
 
 
-def _current_bin_part_patterns() -> list[list[list[list[str]]]]:
+def _empty_bin_max_pieces_from_config() -> list[list[list[int | None]]]:
+    layout_config = getBinLayout()
+    return [
+        [[None for _ in section] for section in layer.sections]
+        for layer in layout_config.layers
+    ]
+
+
+def _current_bin_max_pieces() -> list[list[list[int | None]]]:
     runtime_layout = _runtime_distribution_layout()
     if runtime_layout is not None:
-        return extractPartPatterns(runtime_layout)
+        return extractBinMaxPieces(runtime_layout)
 
-    saved = get_bin_part_patterns()
+    saved = get_bin_max_pieces()
     if saved is not None:
         layout_config = getBinLayout()
         reference_layout = mkLayoutFromConfig(layout_config)
-        if layoutMatchesPartPatterns(reference_layout, saved):
+        if layoutMatchesBinMaxPieces(reference_layout, saved):
             return saved
 
-    return _empty_categories_from_config()
+    return _empty_bin_max_pieces_from_config()
 
 
-def _apply_and_persist_bin_part_patterns(patterns: list[list[list[list[str]]]]) -> None:
+def _apply_and_persist_bin_max_pieces(values: list[list[list[int | None]]]) -> None:
     runtime_layout = _runtime_distribution_layout()
-    if runtime_layout is not None and layoutMatchesPartPatterns(runtime_layout, patterns):
-        applyPartPatterns(runtime_layout, patterns)
-        set_bin_part_patterns(extractPartPatterns(runtime_layout))
+    if runtime_layout is not None and layoutMatchesBinMaxPieces(runtime_layout, values):
+        applyBinMaxPieces(runtime_layout, values)
+        set_bin_max_pieces(extractBinMaxPieces(runtime_layout))
         return
 
-    set_bin_part_patterns(patterns)
+    set_bin_max_pieces(values)
 
 
 def _empty_not_in_inventory_from_config() -> list[list[list[bool]]]:
@@ -298,14 +305,12 @@ def set_not_in_inventory_mode(
     return {"ok": True, "scope": scope, "enabled": enabled, "not_in_inventory_bin_count": total}
 
 
-def assignable_bins(*, not_in_inventory: bool, skip_pinned: bool = False) -> list[tuple[int, int, int]]:
+def assignable_bins(*, not_in_inventory: bool) -> list[tuple[int, int, int]]:
     """The bins a category may be given, as (layer, section, bin): every bin of
     an enabled layer and section in the given not-in-inventory pool, never the
-    exit bin (it is the discard), and with ``skip_pinned`` none that has part
-    ids pinned to it. Bottom layers first (they hold the larger bins), then
-    section and bin order."""
+    exit bin (it is the discard). Bottom layers first (they hold the larger
+    bins), then section and bin order."""
     flags = _current_not_in_inventory()
-    pins = _current_bin_part_patterns() if skip_pinned else None
     exit_bin = get_exit_bin()
     exit_address = (
         (exit_bin["layer_index"], exit_bin["section_index"], exit_bin["bin_index"])
@@ -325,8 +330,6 @@ def assignable_bins(*, not_in_inventory: bool, skip_pinned: bool = False) -> lis
                     continue
                 if bool(flags[li][si][bi]) != not_in_inventory:
                     continue
-                if pins is not None and pins[li][si][bi]:
-                    continue
                 out.append((li, si, bi))
     out.sort(key=lambda t: (-t[0], t[1], t[2]))
     return out
@@ -337,7 +340,7 @@ def assign_ranked_categories(category_ids: list[str]) -> list[dict[str, Any]]:
     order assignable_bins lists them (biggest bins first). The bins left out
     keep no category; categories past the last bin get none. Which category
     went where, in order."""
-    targets = assignable_bins(not_in_inventory=False, skip_pinned=True)
+    targets = assignable_bins(not_in_inventory=False)
     categories = _current_bin_categories()
     placed: list[dict[str, Any]] = []
     for (li, si, bi), category in zip(targets, category_ids):
@@ -561,54 +564,36 @@ def assign_bin_categories(
     }
 
 
-def assign_bin_part_patterns(
+def assign_bin_max_pieces(
     *,
     layer_index: int,
     section_index: int,
     bin_index: int,
-    part_patterns: list[str],
+    max_pieces: int | None,
 ) -> dict[str, Any]:
-    patterns = _current_bin_part_patterns()
+    values = _current_bin_max_pieces()
 
-    if layer_index < 0 or layer_index >= len(patterns):
+    if layer_index < 0 or layer_index >= len(values):
         raise HTTPException(status_code=400, detail="Invalid layer index.")
-    if section_index < 0 or section_index >= len(patterns[layer_index]):
+    if section_index < 0 or section_index >= len(values[layer_index]):
         raise HTTPException(status_code=400, detail="Invalid section index.")
-    if bin_index < 0 or bin_index >= len(patterns[layer_index][section_index]):
+    if bin_index < 0 or bin_index >= len(values[layer_index][section_index]):
         raise HTTPException(status_code=400, detail="Invalid bin index.")
+    if max_pieces is not None and max_pieces < 0:
+        raise HTTPException(status_code=400, detail="max_pieces cannot be negative.")
 
-    cleaned: list[str] = []
-    for pattern in part_patterns:
-        if not isinstance(pattern, str):
-            raise HTTPException(status_code=400, detail="part_patterns must be strings.")
-        pattern = pattern.strip()
-        if not pattern or pattern in cleaned:
-            continue
-        if pattern == "*" or pattern.rstrip("*") == "":
-            raise HTTPException(status_code=400, detail="A part pattern needs an id before the *.")
-        cleaned.append(pattern)
-
-    # A pattern lives in exactly one bin, same as a category: assigning it here
-    # moves it out of whatever bin it was pinned to before.
-    target = (layer_index, section_index, bin_index)
-    for li, layer in enumerate(patterns):
-        for si, section in enumerate(layer):
-            for bi, existing in enumerate(section):
-                if (li, si, bi) == target or not existing:
-                    continue
-                section[bi] = [p for p in existing if p not in cleaned]
-
-    patterns[layer_index][section_index][bin_index] = cleaned
-    _apply_and_persist_bin_part_patterns(patterns)
+    values[layer_index][section_index][bin_index] = max_pieces
+    _apply_and_persist_bin_max_pieces(values)
     return {
         "ok": True,
         "layer_index": layer_index,
         "section_index": section_index,
         "bin_index": bin_index,
-        "part_patterns": cleaned,
+        "max_pieces": max_pieces,
         "message": (
-            f"Pinned {len(cleaned)} part pattern{'' if len(cleaned) == 1 else 's'} "
-            f"to bin {bin_index + 1} on layer {layer_index + 1}."
+            f"Set bin {bin_index + 1} on layer {layer_index + 1} to {max_pieces} pieces max."
+            if max_pieces is not None
+            else f"Bin {bin_index + 1} on layer {layer_index + 1} now uses the layer's default limit."
         ),
     }
 
@@ -834,17 +819,17 @@ def get_bins_layout() -> Dict[str, Any]:
             except (IndexError, TypeError):
                 bin_out["not_in_inventory"] = False
 
-    # Overlay manually pinned part patterns.
-    part_patterns = _current_bin_part_patterns()
+    # Overlay per-bin max-pieces overrides.
+    bin_max_pieces = _current_bin_max_pieces()
     for layer_out in layers_out:
         li = layer_out["layer_index"]
         for bin_out in layer_out["bins"]:
             si = bin_out["section_index"]
             bi = bin_out["bin_index"]
             try:
-                bin_out["part_patterns"] = list(part_patterns[li][si][bi])
+                bin_out["max_pieces"] = bin_max_pieces[li][si][bi]
             except (IndexError, TypeError):
-                bin_out["part_patterns"] = []
+                bin_out["max_pieces"] = None
 
     # Overlay the operator-configured EXIT bin, if any (see
     # subsystems/distribution/exit_bin.py for what it's for).
@@ -1095,13 +1080,13 @@ def assign_bins_categories(payload: AssignBinCategoriesPayload) -> Dict[str, Any
     )
 
 
-@router.post("/api/bins/parts/assign")
-def assign_bins_part_patterns(payload: AssignBinPartPatternsPayload) -> Dict[str, Any]:
-    return assign_bin_part_patterns(
+@router.post("/api/bins/max-pieces/assign")
+def assign_bins_max_pieces(payload: AssignBinMaxPiecesPayload) -> Dict[str, Any]:
+    return assign_bin_max_pieces(
         layer_index=payload.layer_index,
         section_index=payload.section_index,
         bin_index=payload.bin_index,
-        part_patterns=payload.part_patterns,
+        max_pieces=payload.max_pieces,
     )
 
 

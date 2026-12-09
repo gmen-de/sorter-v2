@@ -14,7 +14,7 @@ from secrets_crypto import decrypt_str, encrypt_str
 from . import webpush
 
 # What a device can switch on and off.
-EVENTS = ("incident", "bin_full", "stopped")
+EVENTS = ("incident", "bin_full", "stopped", "feeder_empty")
 
 _TTL_S = 6 * 3600
 # The push service no longer knows the subscription.

@@ -22,6 +22,9 @@ _INCIDENT_AFTER_S = 8.0
 _STOP_AFTER_S = 5.0
 # A stop this soon after the operator pressed Pause or Reset is theirs.
 _OPERATOR_WINDOW_S = 15.0
+# C1 has no camera of its own, so an empty hopper shows up as C2 sitting
+# empty (nothing arrives from C1 to refill it) for this long.
+_FEEDER_EMPTY_AFTER_S = 300.0
 
 
 @dataclass
@@ -32,6 +35,9 @@ class Snapshot:
     hardware_error: dict[str, str] | None
     # (layer, section, bin) of every full bin; None while the layout is unknown.
     full_bins: set[tuple[int, int, int]] | None
+    # feeder_ch2's current state and the monotonic time it entered it; None if
+    # unknown.
+    feeder_ch2_state: tuple[str, float] | None
 
 
 @dataclass
@@ -55,12 +61,19 @@ class Detector:
         self._operator_at: float | None = None
         self._error_told: str | None = None
         self._full: set[tuple[int, int, int]] | None = None
+        self._feeder_empty_since: float | None = None
+        self._feeder_empty_told = False
 
     def operatorStopped(self, now: float) -> None:
         self._operator_at = now
 
     def observe(self, now: float, snap: Snapshot) -> list[Notice]:
-        return [*self._incidents(now, snap), *self._stops(now, snap), *self._bins(snap)]
+        return [
+            *self._incidents(now, snap),
+            *self._stops(now, snap),
+            *self._bins(snap),
+            *self._feederEmpty(now, snap),
+        ]
 
     def _incidents(self, now: float, snap: Snapshot) -> list[Notice]:
         card = snap.incident
@@ -127,6 +140,23 @@ class Detector:
         body = "; ".join(names)
         return [Notice("bin_full", title, body[0].upper() + body[1:], f"bin_full:{sorted(new)}")]
 
+    def _feederEmpty(self, now: float, snap: Snapshot) -> list[Notice]:
+        state = snap.feeder_ch2_state
+        since = state[1] if state is not None and state[0] == "empty" else None
+        if since != self._feeder_empty_since:
+            self._feeder_empty_since, self._feeder_empty_told = since, False
+        if since is None or self._feeder_empty_told or now - since < _FEEDER_EMPTY_AFTER_S:
+            return []
+        self._feeder_empty_told = True
+        return [
+            Notice(
+                "feeder_empty",
+                "Hopper empty",
+                "No piece has come from C1 in 5 minutes.",
+                "feeder_empty",
+            )
+        ]
+
 
 def _fullBins() -> set[tuple[int, int, int]] | None:
     from bin_contents import get_current_bin_piece_counts
@@ -141,10 +171,26 @@ def _fullBins() -> set[tuple[int, int, int]] | None:
         if not 0 <= layer_index < len(layout.layers):
             continue
         layer = layout.layers[layer_index]
-        limit = layer.max_pieces_per_bin
-        if layer.enabled and limit is not None and count >= limit:
+        if not layer.enabled:
+            continue
+        sections = getattr(layer, "sections", None) or []
+        b = (
+            sections[section_index].bins[bin_index]
+            if 0 <= section_index < len(sections) and 0 <= bin_index < len(sections[section_index].bins)
+            else None
+        )
+        bin_max = getattr(b, "max_pieces", None) if b is not None else None
+        limit = bin_max if bin_max is not None else layer.max_pieces_per_bin
+        if limit is not None and count >= limit:
             full.add((layer_index, section_index, bin_index))
     return full
+
+
+def _machineState(machine: str) -> tuple[str, float] | None:
+    from server import shared_state
+
+    runtime_stats = getattr(shared_state.gc_ref, "runtime_stats", None)
+    return runtime_stats.machineState(machine) if runtime_stats is not None else None
 
 
 def readSnapshot() -> Snapshot:
@@ -159,6 +205,7 @@ def readSnapshot() -> Snapshot:
         incident=incidents.describe(incidents.openIncident(gc)) if gc is not None else None,
         hardware_error=dict(error) if error else None,
         full_bins=_fullBins(),
+        feeder_ch2_state=_machineState("feeder_ch2"),
     )
 
 

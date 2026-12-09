@@ -769,7 +769,7 @@ def preview_resort_profile() -> dict[str, Any]:
     would get. Nothing changes."""
     since, sync_state = _resort_since()
     shapes, pieces, unidentified = _resort_shapes(since)
-    bins = len(assignable_bins(not_in_inventory=False, skip_pinned=True))
+    bins = len(assignable_bins(not_in_inventory=False))
     return {
         "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat(),
         "profile_name": sync_state.get("profile_name"),

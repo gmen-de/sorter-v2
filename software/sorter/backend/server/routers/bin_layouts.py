@@ -154,8 +154,8 @@ def apply_bin_layout(layout_id: str) -> dict[str, Any]:
         bin_layout_store.set_bin_categories(snapshot["bin_categories"])
     if snapshot.get("not_in_inventory_bins") is not None:
         bin_layout_store.set_not_in_inventory_bins(snapshot["not_in_inventory_bins"])
-    if snapshot.get("bin_part_patterns") is not None:
-        bin_layout_store.set_bin_part_patterns(snapshot["bin_part_patterns"])
+    if snapshot.get("bin_max_pieces") is not None:
+        bin_layout_store.set_bin_max_pieces(snapshot["bin_max_pieces"])
     bin_layout_store.set_active_bin_layout(layout_id)
     return {
         "ok": True,

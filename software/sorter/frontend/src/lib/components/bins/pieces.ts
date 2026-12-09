@@ -38,11 +38,6 @@ export function categoryLabel(categoryIds: string[]): string {
 	return categoryIds.map((id) => formatCategoryName(id)).join(', ');
 }
 
-export function partPatternLabel(partPatterns: string[] | null | undefined): string {
-	if (!partPatterns || partPatterns.length === 0) return '';
-	return partPatterns.join(', ');
-}
-
 export function formatLastSeen(timestamp: number | null | undefined): string {
 	if (!timestamp) return 'n/a';
 	return new Date(timestamp * 1000).toLocaleString();

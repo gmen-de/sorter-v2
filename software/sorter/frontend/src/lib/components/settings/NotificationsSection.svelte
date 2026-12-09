@@ -27,6 +27,11 @@
 			key: 'stopped',
 			label: 'Run stopped',
 			help: 'Sorting stopped without you pausing it, or the machine reports a hardware error.'
+		},
+		{
+			key: 'feeder_empty',
+			label: 'Hopper empty',
+			help: 'No piece has come from C1 in 5 minutes.'
 		}
 	];
 
@@ -40,7 +45,8 @@
 	let events = $state<push.PushStatus['events']>({
 		incident: true,
 		bin_full: true,
-		stopped: true
+		stopped: true,
+		feeder_empty: true
 	});
 
 	function httpBase(): string {

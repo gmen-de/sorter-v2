@@ -463,6 +463,11 @@ class PulsePerceptionFeeding(BaseState):
                     "above": self._recoveryMotor(held.channel - 1, cfg),
                 },
                 judge=pieceGoneFrom(self.gc.perception_service, held.channel, held.box),
+                # On C2 and C3 this is never a real jam: only round parts land
+                # there, and one lying awkwardly just rides the rotor instead
+                # of advancing. Once the procedure gives up, keep going rather
+                # than wait on the operator.
+                auto_resolve_on_give_up=held.channel in (2, 3),
             )
         return True
 

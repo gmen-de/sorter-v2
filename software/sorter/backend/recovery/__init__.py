@@ -30,6 +30,10 @@ class _Run:
     recovery: Recovery
     kind: str
     published: Optional[dict[str, Any]] = None
+    # True when giving up is itself the fix: nothing was ever really jammed
+    # (e.g. a round part riding C3's landing zone instead of a real jam), so
+    # the incident closes itself rather than waiting on the operator.
+    auto_resolve_on_give_up: bool = False
 
 
 _run: Optional[_Run] = None
@@ -51,6 +55,7 @@ def start(
     motors: dict[str, ChannelMotor],
     judge: Judge,
     exit_turn: Callable[[], Optional[float]] | None = None,
+    auto_resolve_on_give_up: bool = False,
 ) -> bool:
     """Start ``procedure`` for the open ``kind`` incident. False when another
     recovery is running or the incident is not open."""
@@ -59,7 +64,7 @@ def start(
 
     if _run is not None or incidents.openIncident(gc, kind) is None:
         return False
-    _run = _Run(Recovery(PROCEDURES[procedure], motors, judge, exit_turn), kind)
+    _run = _Run(Recovery(PROCEDURES[procedure], motors, judge, exit_turn), kind, auto_resolve_on_give_up=auto_resolve_on_give_up)
     _publish(gc, _run)
     return True
 
@@ -83,6 +88,8 @@ def step(gc: Any) -> None:
         _run = None
         if run.recovery.state == FREED:
             gc.runtime_stats.clearActiveIncident(kind=run.kind, resolved_by="recovery")
+        elif run.recovery.state == GAVE_UP and run.auto_resolve_on_give_up:
+            gc.runtime_stats.clearActiveIncident(kind=run.kind, resolved_by="auto")
 
 
 def stop(gc: Any) -> bool:

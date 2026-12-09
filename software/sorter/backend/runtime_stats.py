@@ -392,6 +392,14 @@ class RuntimeStatsCollector:
         """Return the currently active blocking incident, if any."""
         return dict(self._active_incident) if self._active_incident else None
 
+    def machineState(self, machine: str) -> tuple[str, float] | None:
+        """The state ``machine`` is currently in, and the monotonic time it
+        entered that state — None if the machine has never reported one."""
+        current = self._state_current.get(machine)
+        if current is None:
+            return None
+        return str(current.get("state")), float(current.get("entered_at_monotonic", time.monotonic()))
+
     def clearActiveIncident(
         self,
         *,
