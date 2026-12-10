@@ -203,6 +203,12 @@ class KnownObject:
     # tell whether the chute or a door has to move at all.
     drop_address: Optional[Tuple[int, int, int]] = None
     destination_bin: Optional[Tuple[int, int, int]] = None
+    # The bin Hive's piece statistics should credit this piece to, when that
+    # differs from destination_bin (the exit bin: physically the piece went
+    # there, but destination_bin stays None so it is never booked locally or
+    # to StudSphere — see positioning.py's _commitDoorSelectSuccess). None
+    # for every ordinary piece, where destination_bin already says it.
+    report_bin: Optional[Tuple[int, int, int]] = None
     thumbnail: Optional[str] = None
     latest_captured_crop: Optional[str] = None
     latest_captured_crop_ts: Optional[float] = None

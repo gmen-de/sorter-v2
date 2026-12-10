@@ -20,7 +20,7 @@ from sorting_profile import SortingProfile, MISC_CATEGORY
 from bin_layout_store import set_bin_categories
 import db
 from defs.events import PauseCommandData, PauseCommandEvent
-from defs.known_object import PieceStage, notePieceProblem
+from defs.known_object import ClassificationStatus, PieceStage, notePieceProblem
 from hardware.fault import HardwareFault
 from utils.event import knownObjectToEvent
 
@@ -450,11 +450,20 @@ class Positioning(BaseState):
         piece.drop_layer_index = address.layer_index
         piece.drop_address = (address.layer_index, address.section_index, address.bin_index)
         # The exit bin is the discard: nothing that goes into it is booked to a
-        # bin, so it keeps no contents and counts nothing.
+        # bin locally, so it keeps no contents and StudSphere never hears of
+        # it. Hive's statistics still see it, as the configured exit bin
+        # (report_bin) — but only for a piece that was actually classified: an
+        # unrecognized piece or a multi-drop failure never had a real
+        # identity to distribute, so it is left out of Hive's counts too, the
+        # same as before.
+        is_exit_bin = self._isExitBin(address)
         piece.destination_bin = (
-            None
-            if self._isExitBin(address)
-            else (address.layer_index, address.section_index, address.bin_index)
+            None if is_exit_bin else (address.layer_index, address.section_index, address.bin_index)
+        )
+        piece.report_bin = (
+            (address.layer_index, address.section_index, address.bin_index)
+            if is_exit_bin and piece.classification_status == ClassificationStatus.classified
+            else None
         )
         piece.updated_at = time.time()
         self._piece = piece

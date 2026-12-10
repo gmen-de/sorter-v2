@@ -117,6 +117,14 @@ def _createTables(conn: sqlite3.Connection) -> None:
         # list of {"kind", "message", "at", "after_s"}, oldest first (see
         # normalizeProblems). NULL when nothing did.
         "problems": "TEXT",
+        # The bin to report this piece under to Hive, when that differs from
+        # bin_x/y/z (the exit bin: bin_x/y/z stay NULL so the piece keeps
+        # counting locally as exited/undistributed — see KnownObject.report_bin
+        # and listRecordsAfter). NULL for every ordinary piece, where bin_x/y/z
+        # already say it.
+        "report_bin_x": "INTEGER",
+        "report_bin_y": "INTEGER",
+        "report_bin_z": "INTEGER",
     })
     # Operator-flagged capture issues, one row per (piece, reason) so the
     # flags are queryable — "how many pieces were flagged blurry this
@@ -278,6 +286,10 @@ def recordPiece(
     bin_x = bin_y = bin_z = None
     if isinstance(dest, (list, tuple)) and len(dest) == 3:
         bin_x, bin_y, bin_z = (int(dest[0]), int(dest[1]), int(dest[2]))
+    report = piece.get("report_bin")
+    report_bin_x = report_bin_y = report_bin_z = None
+    if isinstance(report, (list, tuple)) and len(report) == 3:
+        report_bin_x, report_bin_y, report_bin_z = (int(report[0]), int(report[1]), int(report[2]))
     import training_runs
 
     seen_at = piece.get("created_at")
@@ -306,12 +318,12 @@ def recordPiece(
             "INSERT INTO piece_records "
             "(uuid, run_id, machine_id, seen_at, recorded_at, classification_status, "
             "part_id, part_name, color_id, color_name, category_id, confidence, "
-            "bin_x, bin_y, bin_z, dead, brickognize_preview_url, "
+            "bin_x, bin_y, bin_z, report_bin_x, report_bin_y, report_bin_z, dead, brickognize_preview_url, "
             "brickognize_listing_id, brickognize_item_rank, brickognize_item_type, "
             "brickognize_color_rank, color_provider, mold_provider, color_confidence, sync_seq, "
             "training_run_id, training_segment_id, training_color_id, training_label_source, training_updated_at, "
             "problems) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(uuid) DO UPDATE SET "
             "run_id=excluded.run_id, machine_id=excluded.machine_id, "
             "seen_at=excluded.seen_at, recorded_at=excluded.recorded_at, "
@@ -320,6 +332,7 @@ def recordPiece(
             "color_id=excluded.color_id, color_name=excluded.color_name, "
             "category_id=excluded.category_id, confidence=excluded.confidence, "
             "bin_x=excluded.bin_x, bin_y=excluded.bin_y, bin_z=excluded.bin_z, "
+            "report_bin_x=excluded.report_bin_x, report_bin_y=excluded.report_bin_y, report_bin_z=excluded.report_bin_z, "
             "dead=excluded.dead, brickognize_preview_url=excluded.brickognize_preview_url, "
             "brickognize_listing_id=excluded.brickognize_listing_id, "
             "brickognize_item_rank=excluded.brickognize_item_rank, "
@@ -356,6 +369,9 @@ def recordPiece(
                 bin_x,
                 bin_y,
                 bin_z,
+                report_bin_x,
+                report_bin_y,
+                report_bin_z,
                 dead,
                 piece.get("brickognize_preview_url"),
                 piece.get("brickognize_listing_id"),
@@ -940,7 +956,14 @@ def iterPieceSummaries(
 _SYNC_COLUMNS = (
     "id, sync_seq, uuid, run_id, machine_id, seen_at, recorded_at, classification_status, "
     "part_id, part_name, color_id, color_name, category_id, confidence, "
-    "bin_x, bin_y, bin_z, dead, brickognize_preview_url, "
+    # Hive sees the piece under report_bin_x/y/z when set (the exit bin: this
+    # machine keeps no local contents or StudSphere booking for it, but Hive's
+    # per-bin statistics should still count it as distributed there) and under
+    # bin_x/y/z otherwise, same as every other sorter.
+    "COALESCE(report_bin_x, bin_x) AS bin_x, "
+    "COALESCE(report_bin_y, bin_y) AS bin_y, "
+    "COALESCE(report_bin_z, bin_z) AS bin_z, "
+    "dead, brickognize_preview_url, "
     "brickognize_listing_id, brickognize_item_rank, brickognize_item_type, "
     "brickognize_color_rank, color_provider, mold_provider, color_confidence, "
     "part_correct, color_corrected_id, part_feedback_submitted, color_feedback_submitted, "

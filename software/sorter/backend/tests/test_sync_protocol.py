@@ -135,6 +135,20 @@ class CursorRuleTests(_DbTestCase):
         self.assertEqual(7, final[0]["bin_z"])
         self.assertEqual("85", final[0]["color_corrected_id"])
 
+    def test_the_exit_bin_reports_to_hive_but_stays_out_of_local_bin_stats(self) -> None:
+        # The exit bin keeps no local contents (destination_bin stays None, so
+        # the piece is not booked to any bin and StudSphere never hears of it
+        # — see positioning.py), but Hive's own statistics should still count
+        # it as distributed to the configured exit bin.
+        self.record("a", destination_bin=None, report_bin=[1, 0, 0])
+        row = piece_records.listRecordsAfter(0, 10)[0]
+        self.assertEqual((1, 0, 0), (row["bin_x"], row["bin_y"], row["bin_z"]))
+        payload = hive_sync._recordToPayload(row)
+        self.assertEqual((1, 0, 0), (payload["bin_x"], payload["bin_y"], payload["bin_z"]))
+        # Locally the piece still counts as exited, not distributed to a bin.
+        counts = piece_records.exitedPartCountsSince(0)
+        self.assertEqual([("3001", "Brick 2 x 4", 1)], counts["parts"])
+
     def test_a_correction_on_an_unknown_piece_takes_no_seq(self) -> None:
         self.record("a")
         seq_before = piece_records.listRecordsAfter(0, 10)[-1]["sync_seq"]

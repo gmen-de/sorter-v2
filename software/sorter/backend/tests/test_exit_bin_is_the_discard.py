@@ -82,6 +82,47 @@ def test_what_goes_into_the_exit_bin_is_booked_to_no_bin() -> None:
         assert not p._isExitBin(BinAddress(1, 0, 0))
 
 
+def test_what_goes_into_the_exit_bin_still_reports_to_hive() -> None:
+    """destination_bin stays None (booked to no bin, no StudSphere), but a
+    CLASSIFIED piece's report_bin carries the exit bin's address so Hive's
+    piece sync still counts it as distributed there (see
+    piece_records.listRecordsAfter). An unrecognized piece or a multi-drop
+    failure never had a real identity to distribute, so it is left out of
+    Hive's counts too, same as any other bin."""
+    from subsystems.distribution import positioning as pos
+    from subsystems.distribution.chute import BinAddress
+    from defs.known_object import ClassificationStatus, KnownObject
+
+    p = pos.Positioning.__new__(pos.Positioning)
+    p.logger = SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+    p.gc = SimpleNamespace(disable_servos=True)
+    p.event_queue = SimpleNamespace(put=lambda *a: None)
+    p._door_select_started_at = 0.0
+    p._pending_door_layer_index = 1
+
+    def commit(status, address) -> KnownObject:
+        piece = KnownObject(classification_status=status)
+        p._pending_piece = piece
+        p._pending_category_id = "misc"
+        p._target_address = address
+        with patch.object(pos, "_configuredExitBin", return_value=RAW):
+            p._commitDoorSelectSuccess()
+        return piece
+
+    classified = commit(ClassificationStatus.classified, BinAddress(1, 0, 0))
+    assert classified.destination_bin is None
+    assert classified.report_bin == (1, 0, 0)
+
+    for status in (ClassificationStatus.multi_drop_fail, ClassificationStatus.not_found, ClassificationStatus.unknown):
+        unreported = commit(status, BinAddress(1, 0, 0))
+        assert unreported.destination_bin is None
+        assert unreported.report_bin is None
+
+    other = commit(ClassificationStatus.classified, BinAddress(0, 0, 0))
+    assert other.destination_bin == (0, 0, 0)
+    assert other.report_bin is None
+
+
 def test_positioning_holds_the_piece_while_the_exit_bin_cannot_catch() -> None:
     from subsystems.distribution import positioning as pos
     from subsystems.distribution.states import DistributionState
