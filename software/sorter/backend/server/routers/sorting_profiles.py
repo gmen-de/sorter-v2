@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from bin_contents import start_new_sorting_session
+from bin_layout_store import get_exit_bin
 from local_state import get_hive_config, get_sorting_profile_sync_state, set_sorting_profile_sync_state
 from server import shared_state
 from server.hive_models import HiveClient, HiveError
@@ -131,11 +132,22 @@ def _preassign_bins_from_rules(artifact: dict[str, Any]) -> int:
     if not rule_ids:
         return 0
 
+    exit_cfg = get_exit_bin()
+    exit_key = (
+        (exit_cfg["layer_index"], exit_cfg["section_index"], exit_cfg["bin_index"])
+        if isinstance(exit_cfg, dict)
+        else None
+    )
+
     categories = _current_bin_categories()
     assigned = 0
-    for layer in categories:
-        for section in layer:
-            for bin_categories in section:
+    for layer_idx, layer in enumerate(categories):
+        for section_idx, section in enumerate(layer):
+            for bin_idx, bin_categories in enumerate(section):
+                # The exit bin is the discard: it is never given a category,
+                # by this or any other assignment path (see assignable_bins).
+                if (layer_idx, section_idx, bin_idx) == exit_key:
+                    continue
                 if assigned >= len(rule_ids):
                     continue
                 bin_categories.clear()

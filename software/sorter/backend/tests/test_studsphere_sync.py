@@ -179,6 +179,33 @@ def test_emptied_without_receipt_goes_to_zero_and_layer_clears_have_no_bag(env):
     assert fake.bins["L1-S1-B1"] == Counter() and fake.bins["L1-S1-B2"] == Counter()
 
 
+def test_the_configured_exit_bin_is_never_booked_to_studsphere(env):
+    # The exit bin is the discard, not a real inventory location: it is
+    # booked and shown locally like any other bin (bin_contents.py), but
+    # never added, cleared or restored in StudSphere.
+    from bin_contents import get_current_bin_piece_counts, restore_last_bin_clear
+    from bin_layout_store import set_exit_bin
+
+    fake, syncer = env
+    set_exit_bin(0, 0, 0)
+    turn_on(syncer)
+    record_piece_distribution(piece("a", 0))
+    record_piece_distribution(piece("b", 1))
+    drain(syncer)
+
+    assert get_current_bin_piece_counts()[(0, 0, 0)] == 1  # booked locally
+    assert fake.bins["L1-S1-B1"] == Counter()  # never told to StudSphere
+    assert fake.bins["L1-S1-B2"] == Counter({("3070", "17"): 1})
+
+    clear_current_session_bins(scope="bin", layer_index=0, section_index=0, bin_index=0, zip_name="ZIP0004")
+    drain(syncer)
+    assert "ZIP0004" not in fake.zips
+
+    restore_last_bin_clear(layer_index=0, section_index=0, bin_index=0)
+    drain(syncer)
+    assert fake.bins["L1-S1-B1"] == Counter()
+
+
 def test_resent_batch_counts_once(env):
     fake, syncer = env
     turn_on(syncer)

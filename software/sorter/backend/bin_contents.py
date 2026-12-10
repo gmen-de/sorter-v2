@@ -480,8 +480,12 @@ def record_piece_distribution(piece: dict[str, Any]) -> None:
         conn.commit()
         _refresh_bin_piece_counts(conn)
         # Still inside the write lock, so StudSphere sees adds and clears in
-        # the order they happened here.
-        _notify_studsphere_piece(piece, layer_index, section_index, bin_index)
+        # the order they happened here. The configured exit bin is kept out
+        # of StudSphere entirely (it is the discard, not a real inventory
+        # location) even though it is booked and shown like any other bin
+        # locally — see _isConfiguredExitBin.
+        if not _isConfiguredExitBin(layer_index, section_index, bin_index):
+            _notify_studsphere_piece(piece, layer_index, section_index, bin_index)
 
 
 def get_distributed_part_keys_since(since_ts: float) -> list[tuple[str | None, str | None]]:
@@ -686,7 +690,10 @@ def clear_current_session_bins(
         )
         conn.commit()
         _refresh_bin_piece_counts(conn)
-        _notify_studsphere_cleared(emptied, zip_name if scope == "bin" else None)
+        # The exit bin empties locally like any other bin above, but it was
+        # never booked to StudSphere, so it is never re-booked there either.
+        studsphere_emptied = [b for b in emptied if not _isConfiguredExitBin(*b)]
+        _notify_studsphere_cleared(studsphere_emptied, zip_name if scope == "bin" else None)
         return {"ok": True, "cleared_bins": cleared_bins, "snapshot_id": closed_snapshot_id}
 
 
@@ -788,12 +795,13 @@ def restore_last_bin_clear(*, layer_index: int, section_index: int, bin_index: i
                 f"SELECT part_id, color_id, count FROM bin_item_aggregates WHERE {where}", key
             ).fetchall()
         ]
-        try:
-            import studsphere_sync
+        if not _isConfiguredExitBin(layer_index, section_index, bin_index):
+            try:
+                import studsphere_sync
 
-            studsphere_sync.onBinRestored((layer_index, section_index, bin_index), items)
-        except Exception as exc:
-            db.report_failure("studsphere_restored", exc)
+                studsphere_sync.onBinRestored((layer_index, section_index, bin_index), items)
+            except Exception as exc:
+                db.report_failure("studsphere_restored", exc)
         return {
             "ok": True,
             "restored_pieces": int(flush["piece_count"]),
@@ -801,6 +809,26 @@ def restore_last_bin_clear(*, layer_index: int, section_index: int, bin_index: i
             "landed_since": landed_since,
             "piece_count": int(flush["piece_count"]) + landed_since,
         }
+
+
+def _isConfiguredExitBin(layer_index: int, section_index: int, bin_index: int) -> bool:
+    """The operator-configured exit bin (the discard) is booked and shown
+    like any other bin here, but it is not a real inventory location, so it
+    is kept out of StudSphere entirely: never added to, never cleared,
+    never restored there (see record_piece_distribution,
+    clear_current_session_bins, restore_last_bin_clear)."""
+    try:
+        from bin_layout_store import get_exit_bin
+
+        exit_bin = get_exit_bin()
+    except Exception:
+        return False
+    return (
+        isinstance(exit_bin, dict)
+        and exit_bin.get("layer_index") == layer_index
+        and exit_bin.get("section_index") == section_index
+        and exit_bin.get("bin_index") == bin_index
+    )
 
 
 def _notify_studsphere_piece(piece: dict[str, Any], layer_index: int, section_index: int, bin_index: int) -> None:

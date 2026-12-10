@@ -538,6 +538,18 @@ def assign_bin_categories(
             )
         cleaned.append(category_id)
 
+    # The exit bin is the discard: nothing is ever assigned to it manually
+    # either, same as the automatic assignment paths (assignable_bins).
+    if cleaned:
+        exit_bin = get_exit_bin()
+        if isinstance(exit_bin, dict) and (
+            exit_bin["layer_index"], exit_bin["section_index"], exit_bin["bin_index"]
+        ) == (layer_index, section_index, bin_index):
+            raise HTTPException(
+                status_code=400,
+                detail="This bin is the configured exit bin and cannot be given a category.",
+            )
+
     # A category lives in exactly one bin. Drop these category_ids from every
     # other bin first so a manual assignment moves the category here rather than
     # leaving a stale duplicate that the positioner would match first.

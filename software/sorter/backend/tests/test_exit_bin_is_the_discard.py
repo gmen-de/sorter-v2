@@ -1,5 +1,9 @@
-"""A configured exit bin is the discard: nothing falls past it, and like the
-discard it keeps no record of what is in it."""
+"""A configured exit bin is the discard: nothing falls past it. A classified
+piece routed there is booked like any other bin's — it shows in the bin's
+contents and syncs to Hive the same as a real category match — but it is kept
+out of StudSphere, which never hears of this bin (see bin_contents.py). An
+unrecognized piece or a multi-drop failure never had a real identity to
+book anywhere, so it is still booked to no bin, same as before."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -82,13 +86,12 @@ def test_what_goes_into_the_exit_bin_is_booked_to_no_bin() -> None:
         assert not p._isExitBin(BinAddress(1, 0, 0))
 
 
-def test_what_goes_into_the_exit_bin_still_reports_to_hive() -> None:
-    """destination_bin stays None (booked to no bin, no StudSphere), but a
-    CLASSIFIED piece's report_bin carries the exit bin's address so Hive's
-    piece sync still counts it as distributed there (see
-    piece_records.listRecordsAfter). An unrecognized piece or a multi-drop
-    failure never had a real identity to distribute, so it is left out of
-    Hive's counts too, same as any other bin."""
+def test_a_classified_piece_in_the_exit_bin_is_booked_like_any_other_bin() -> None:
+    """A CLASSIFIED piece routed to the exit bin gets a real destination_bin,
+    the same as any other bin — it is what makes the piece show up in the
+    bin's contents and sync to Hive. An unrecognized piece or a multi-drop
+    failure never had a real identity to book anywhere, so it keeps the old
+    no-bin behaviour even when it lands in the exit bin."""
     from subsystems.distribution import positioning as pos
     from subsystems.distribution.chute import BinAddress
     from defs.known_object import ClassificationStatus, KnownObject
@@ -110,17 +113,14 @@ def test_what_goes_into_the_exit_bin_still_reports_to_hive() -> None:
         return piece
 
     classified = commit(ClassificationStatus.classified, BinAddress(1, 0, 0))
-    assert classified.destination_bin is None
-    assert classified.report_bin == (1, 0, 0)
+    assert classified.destination_bin == (1, 0, 0)
 
     for status in (ClassificationStatus.multi_drop_fail, ClassificationStatus.not_found, ClassificationStatus.unknown):
-        unreported = commit(status, BinAddress(1, 0, 0))
-        assert unreported.destination_bin is None
-        assert unreported.report_bin is None
+        unbooked = commit(status, BinAddress(1, 0, 0))
+        assert unbooked.destination_bin is None
 
     other = commit(ClassificationStatus.classified, BinAddress(0, 0, 0))
     assert other.destination_bin == (0, 0, 0)
-    assert other.report_bin is None
 
 
 def test_positioning_holds_the_piece_while_the_exit_bin_cannot_catch() -> None:

@@ -449,21 +449,16 @@ class Positioning(BaseState):
         piece.category_id = category_id
         piece.drop_layer_index = address.layer_index
         piece.drop_address = (address.layer_index, address.section_index, address.bin_index)
-        # The exit bin is the discard: nothing that goes into it is booked to a
-        # bin locally, so it keeps no contents and StudSphere never hears of
-        # it. Hive's statistics still see it, as the configured exit bin
-        # (report_bin) — but only for a piece that was actually classified: an
-        # unrecognized piece or a multi-drop failure never had a real
-        # identity to distribute, so it is left out of Hive's counts too, the
-        # same as before.
+        # The exit bin is the discard, but a CLASSIFIED piece routed there is
+        # booked like any other bin — it shows in the bin's contents and syncs
+        # to Hive the same as a real category match; only StudSphere is kept
+        # from hearing of this bin (see bin_contents.py). An unrecognized
+        # piece or a multi-drop failure never had a real identity to book
+        # anywhere, so it still gets no bin, same as before.
         is_exit_bin = self._isExitBin(address)
+        unbookable = is_exit_bin and piece.classification_status != ClassificationStatus.classified
         piece.destination_bin = (
-            None if is_exit_bin else (address.layer_index, address.section_index, address.bin_index)
-        )
-        piece.report_bin = (
-            (address.layer_index, address.section_index, address.bin_index)
-            if is_exit_bin and piece.classification_status == ClassificationStatus.classified
-            else None
+            None if unbookable else (address.layer_index, address.section_index, address.bin_index)
         )
         piece.updated_at = time.time()
         self._piece = piece
