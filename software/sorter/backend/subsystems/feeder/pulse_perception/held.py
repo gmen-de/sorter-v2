@@ -9,8 +9,12 @@ At this channel's exit it hangs onto the channel below, so the feeder turns that
 one a little; if a few such turns do not move it, it gives up on that piece and
 sorting goes on around it. Either way the piece is listed on the Cycle time page.
 
-A box that touches the edge of the picture is not watched: part of the piece is
-out of sight, so its center does not follow it.
+A box that touches the edge of the picture is not watched at an exit: part of
+the piece is out of sight, so its center does not follow it. Where pieces land
+it is watched all the same: a piece hanging off the channel above sits at the
+very edge of the picture, so skipping it there would hide exactly the pieces
+this is for. A piece that rides off, or falls on, moves its box by more than
+MOVED_DEG, so it is not taken as held.
 
 Each piece found held, each turn and how it ended go to the control-data log,
 so the record says how often it happens and whether the turns free it.
@@ -97,7 +101,10 @@ class HeldPieces:
         for p in getattr(state, "pieces", ()) or ():
             tid = getattr(p, "sv_bt_track_id", None)
             gap = getattr(p, "com_forward_to_exit_deg", None)
-            if tid is None or gap is None or _atEdge(getattr(p, "bbox", None), frame_size):
+            if tid is None or gap is None:
+                continue
+            zone = int(getattr(p, "zone_code", 0) or 0)
+            if zone != _DROP_ZONE and _atEdge(getattr(p, "bbox", None), frame_size):
                 continue
             key = (channel, int(tid))
             seen.add(key)
@@ -111,7 +118,6 @@ class HeldPieces:
                 continue
             if watch.turned_at is not None and now - watch.turned_at < FREE_SETTLE_S:
                 continue
-            zone = int(getattr(p, "zone_code", 0) or 0)
             if zone == _DROP_ZONE:
                 watch.zone = "landing"
                 if not watch.given_up and now - watch.since >= LANDING_HELD_S:

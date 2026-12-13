@@ -64,11 +64,18 @@ def test_a_piece_held_where_pieces_land_is_handed_to_its_incident_once():
     assert (row["channel"], row["zone"], row["turns"], row["outcome"]) == (3, "landing", 0, "freed")
 
 
-def test_a_box_cut_off_by_the_edge_of_the_picture_is_not_watched():
+def test_a_box_cut_off_by_the_edge_of_the_picture_is_not_watched_at_an_exit():
     watch = HeldPieces(_gc())
-    at_edge = _on((5, 200.0, _DROP), box=(600, 680, 660, 720))
-    for odometer in (0.0, 50.0, 100.0):
-        assert watch.check(3, at_edge, odometer, odometer / 50.0, (1280, 720)) is None
+    at_edge = _on((5, 200.0, _EXIT), box=(600, 680, 660, 720))
+    for odometer in (0.0, 50.0, 100.0, 150.0, 200.0, 250.0):
+        assert watch.check(3, at_edge, odometer, odometer / 10.0, (1280, 720)) is None
+
+
+def test_a_piece_hanging_at_the_edge_where_pieces_land_is_handed_to_its_incident():
+    watch = HeldPieces(_gc())
+    at_edge = _on((5, 200.0, _DROP), box=(600, 0, 660, 40))
+    got = [watch.check(2, at_edge, odometer, odometer / 10.0, (1280, 720)) for odometer in (0.0, 50.0, 100.0)]
+    assert got[0] is None and isinstance(got[1], HeldAtLanding) and got[1].channel == 2 and got[2] is None
 
 
 def test_a_piece_held_at_the_exit_turns_the_channel_below():
