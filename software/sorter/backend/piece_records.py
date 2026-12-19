@@ -1218,29 +1218,51 @@ def getAggregates(gc: Any, *, days: int = 365) -> dict[str, Any]:
     return result
 
 
-def exitedPartCountsSince(since: float) -> dict[str, Any]:
-    """The pieces that went to the exit (no bin of their own, see rateBuckets)
-    since ``since`` (epoch seconds), counted per part number as classified:
-    {"parts": [(part_id, part_name, pieces), ...], "unidentified": n}, where
-    unidentified are the exited pieces with no part number at all."""
+def exitedPartCountsSince(
+    since: float, exit_bin: tuple[int, int, int] | None = None
+) -> dict[str, Any]:
+    """The pieces that went to the exit since ``since`` (epoch seconds),
+    counted per part number as classified: {"parts": [(part_id, part_name,
+    pieces), ...], "unidentified": n}, where unidentified are the exited
+    pieces with no part number at all, and "previews" is one picture address
+    per part number that has one.
+
+    A piece exited when it has no bin of its own, or when its bin is the
+    configured exit bin ``exit_bin`` = (layer, section, bin): a machine with an
+    exit bin records that bin as the piece's destination, so the bin itself
+    is what holds the recognised pieces that matched no rule."""
     exited = (
-        "dead = 0 AND bin_x IS NULL AND seen_at >= ? "
+        "dead = 0 AND seen_at >= ? "
         "AND classification_status NOT IN ('pending', 'classifying')"
     )
+    args: list[Any] = [float(since)]
+    if exit_bin is None:
+        exited += " AND bin_x IS NULL"
+    else:
+        exited += " AND (bin_x IS NULL OR (bin_x = ? AND bin_y = ? AND bin_z = ?))"
+        args += [int(v) for v in exit_bin]
     with _connection() as conn:
         rows = conn.execute(
             f"SELECT part_id, MAX(part_name), COUNT(*) FROM piece_records WHERE {exited} "
             "AND part_id IS NOT NULL AND part_id <> '' GROUP BY part_id",
-            (float(since),),
+            args,
         ).fetchall()
         unidentified = conn.execute(
             f"SELECT COUNT(*) FROM piece_records WHERE {exited} "
             "AND (part_id IS NULL OR part_id = '')",
-            (float(since),),
+            args,
         ).fetchone()[0]
+        # One picture per part number, for a list to show.
+        previews = conn.execute(
+            f"SELECT part_id, MAX(brickognize_preview_url) FROM piece_records WHERE {exited} "
+            "AND part_id IS NOT NULL AND part_id <> '' AND brickognize_preview_url IS NOT NULL "
+            "AND brickognize_preview_url <> '' GROUP BY part_id",
+            args,
+        ).fetchall()
     return {
         "parts": [(str(r[0]), r[1], int(r[2])) for r in rows],
         "unidentified": int(unidentified or 0),
+        "previews": {str(r[0]): str(r[1]) for r in previews},
     }
 
 

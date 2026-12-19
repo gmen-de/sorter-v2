@@ -7,7 +7,20 @@ from __future__ import annotations
 import pytest
 
 import piece_records
-from resort_profile import buildArtifact, groupByShape, resortNames, shapeOf
+from resort_profile import (
+    LARGE_BOX_MM3,
+    boxVolumeMm3,
+    buildHiveDocument,
+    binLabel,
+    estimateBoxMm3,
+    MIN_PIECES,
+    groupByShape,
+    groupPlacements,
+    isLarge,
+    nextRunName,
+    planPlacement,
+    shapeOf,
+)
 from sorting_profile import MISC_CATEGORY, ProfileRouter
 
 NOW = 1_760_000_000.0
@@ -53,6 +66,16 @@ def test_only_exited_pieces_since_the_profile_count() -> None:
     assert counts["unidentified"] == 1
 
 
+def test_the_exit_bin_counts_as_the_exit() -> None:
+    _record("a", "3001", bin_=(0, 3, 0))  # recorded in the exit bin itself
+    _record("b", "3001a", bin_=(0, 3, 0))
+    _record("c", "3003", bin_=(0, 0, 1))  # a bin of its own
+    _record("d", "3022")  # no bin at all
+    counts = piece_records.exitedPartCountsSince(NOW, (0, 3, 0))
+    assert sorted(counts["parts"]) == [("3001", "name of 3001", 1), ("3001a", "name of 3001a", 1), ("3022", "name of 3022", 1)]
+    assert piece_records.exitedPartCountsSince(NOW)["parts"] == [("3022", "name of 3022", 1)]
+
+
 def test_shapes_come_most_pieces_first_with_their_variants() -> None:
     shapes = groupByShape(
         [
@@ -68,24 +91,101 @@ def test_shapes_come_most_pieces_first_with_their_variants() -> None:
     assert shapes[0]["variants"][0] == {"part_id": "3001b", "pieces": 3}
 
 
-def test_every_variant_and_colour_of_a_shape_reaches_its_rule_in_count_order() -> None:
-    shapes = groupByShape([("3003", "Brick 2 x 2", 1), ("3001", "Brick 2 x 4", 9)])
-    artifact = buildArtifact(shapes, name="Resort", description="", resort={"of": "Main", "round": 1})
-    assert [rule["id"] for rule in artifact["rules"]] == ["resort_3001", "resort_3003"]
-    router = ProfileRouter(artifact["program"])
-    for part, color in (("3001", "1"), ("3001c", "5"), ("3001pr0042", None), ("3003", "11")):
-        assert router.route(part, color) == f"resort_{shapeOf(part)}"
-    assert router.route("3004", "1") == MISC_CATEGORY
+def test_the_document_names_each_shape_and_its_variants_in_order() -> None:
+    placed = groupByShape([("3003", "Brick 2 x 2", 1), ("3001", "Brick 2 x 4", 9), ("3001a", None, 2)])
+    document = buildHiveDocument(placed, name="Run #3", description="x")
+    assert [r["id"] for r in document["rules"]] == ["resort_3001", "resort_3003"]
+    assert document["rules"][0]["conditions"] == [
+        {"field": "bricklink_id", "op": "in", "value": ["3001", "3001a"]}
+    ]
 
 
-def test_a_resort_of_a_resort_counts_on_from_the_original() -> None:
-    original, name, round_ = resortNames("Main", None)
-    assert (original, round_) == ("Main", 1) and name.startswith("Resort 1 of Main")
-    original, name, round_ = resortNames(name, {"of": "Main", "round": 1})
-    assert (original, round_) == ("Main", 2) and name.startswith("Resort 2 of Main")
+def test_sizes_come_from_the_box_else_the_name() -> None:
+    box = {"dimensions": {"bbox_x_mm": 16, "bbox_y_mm": 16, "bbox_z_mm": 11.2}}
+    assert boxVolumeMm3(box) > LARGE_BOX_MM3 and isLarge(boxVolumeMm3(box))
+    assert boxVolumeMm3({"dimensions": {"bbox_x_mm": 16}}) is None
+    assert isLarge(estimateBoxMm3("Brick 2 x 2"))
+    assert not isLarge(estimateBoxMm3("Plate 1 x 4"))
+    assert not isLarge(estimateBoxMm3("Tile 2 x 2"))
+    assert not isLarge(None)  # unknown counts as small
 
 
-def test_the_biggest_bins_go_to_the_most_pieces_and_never_the_exit(monkeypatch) -> None:
+def _slots(layout: list[int]) -> list[dict]:
+    # layout: bins per section of each layer, one section per layer.
+    return [
+        {"address": (layer, 0, bin_), "per_section": per}
+        for layer, per in enumerate(layout)
+        for bin_ in range(per)
+    ]
+
+
+def _shape(part: str, pieces: int, large: bool) -> dict:
+    return {"part_id": part, "part_name": part, "pieces": pieces, "variants": [], "large": large}
+
+
+def test_large_shapes_take_the_large_bins_and_small_ones_the_small_bins() -> None:
+    slots = _slots([2, 3])  # 2 large bins (half sections), 3 small
+    shapes = [_shape("L1", 90, True), _shape("S1", 80, False), _shape("L2", 70, True), _shape("S2", 60, False)]
+    placed, unplaced = planPlacement(shapes, slots)
+    where = {s["part_id"]: s["address"] for s in placed}
+    assert where["L1"][0] == where["L2"][0] == 0 and where["S1"][0] == where["S2"][0] == 1
+    assert unplaced == []
+
+
+def test_small_shapes_fill_the_large_bins_that_are_left() -> None:
+    slots = _slots([2, 3])  # 2 large bins, 3 small
+    shapes = [_shape("L1", 90, True)] + [_shape(f"S{i}", 50 - i, False) for i in range(5)]
+    placed, unplaced = planPlacement(shapes, slots)
+    assert len(placed) == 5 and [s["part_id"] for s in unplaced] == ["S4"]
+    classes = {s["part_id"]: s["bin_class"] for s in placed}
+    assert classes["L1"] == "large" and sum(1 for c in classes.values() if c == "large") == 2
+
+
+def test_a_large_shape_never_goes_to_a_small_bin() -> None:
+    slots = _slots([1, 3])
+    shapes = [_shape("L1", 90, True), _shape("L2", 80, True), _shape("S1", 5, False)]
+    placed, unplaced = planPlacement(shapes, slots)
+    assert [s["part_id"] for s in unplaced] == ["L2"]
+    assert {s["part_id"] for s in placed} == {"L1", "S1"}
+
+
+def test_the_shape_with_the_most_volume_gets_a_bin_first_and_rare_ones_none() -> None:
+    slots = _slots([2])  # two large bins
+    shapes = [
+        {**_shape("many", 40, True), "volume": 40_000},
+        {**_shape("heavy", 5, True), "volume": 90_000},
+        {**_shape("few", 2, True), "volume": 500_000},  # too few pieces
+        {**_shape("light", 30, True), "volume": 10_000},
+    ]
+    placed, unplaced = planPlacement(shapes, slots, MIN_PIECES)
+    assert [s["part_id"] for s in placed] == ["heavy", "many"]
+    assert [s["part_id"] for s in unplaced] == ["light"]
+
+
+def test_shapes_given_one_bin_are_one_rule_with_all_their_parts() -> None:
+    placed = [
+        {**_shape("3001", 9, True), "address": (0, 0, 1), "variants": [{"part_id": "3001a", "pieces": 2}]},
+        {**_shape("3003", 5, True), "address": (0, 0, 2)},
+        {**_shape("3004", 4, True), "address": (0, 0, 1)},
+    ]
+    assert [(g["category"], g["address"], [s["part_id"] for s in g["shapes"]]) for g in groupPlacements(placed)] == [
+        ("resort_3001", (0, 0, 1), ["3001", "3004"]),
+        ("resort_3003", (0, 0, 2), ["3003"]),
+    ]
+    rules = buildHiveDocument(placed, name="x", description="y")["rules"]
+    assert [r["id"] for r in rules] == ["resort_3001", "resort_3003"]
+    assert rules[0]["conditions"][0]["value"] == ["3001", "3001a", "3004"]
+    assert rules[0]["name"].endswith("and 1 more")
+
+
+def test_the_next_run_counts_on_and_skips_taken_names() -> None:
+    assert nextRunName("StudSphere Run #2", set()) == "StudSphere Run #3"
+    assert nextRunName("StudSphere Run #2", {"studsphere run #3"}) == "StudSphere Run #4"
+    assert nextRunName("first run", set()) == "first run #2"
+    assert binLabel((0, 3, 0)) == "l1-s4-b1"
+
+
+def test_the_bins_to_give_out_are_in_reading_order_without_the_exit(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from server.routers import bins
@@ -96,20 +196,10 @@ def test_the_biggest_bins_go_to_the_most_pieces_and_never_the_exit(monkeypatch) 
             SimpleNamespace(enabled=True, section_enabled=None, sections=[[None, None, None]]),
         ]
     )
-    categories = [[[[], []]], [[[], [], []]]]
-    saved = {}
     monkeypatch.setattr(bins, "getBinLayout", lambda: layout)
-    monkeypatch.setattr(bins, "get_exit_bin", lambda: {"layer_index": 1, "section_index": 0, "bin_index": 0})
+    monkeypatch.setattr(bins, "get_exit_bin", lambda: {"layer_index": 0, "section_index": 0, "bin_index": 0})
     monkeypatch.setattr(bins, "_current_not_in_inventory", lambda: [[[False, False]], [[False, False, False]]])
-    monkeypatch.setattr(bins, "_current_bin_categories", lambda: categories)
-    monkeypatch.setattr(bins, "_apply_and_persist_bin_categories", lambda c: saved.setdefault("c", c))
-
-    placed = bins.assign_ranked_categories(["most", "second", "third", "fourth"])
-    # Bottom layer (1) first, skipping only its exit bin (0).
-    assert [(p["category_id"], p["bin"]) for p in placed] == [
-        ("most", [1, 0, 1]),
-        ("second", [1, 0, 2]),
-        ("third", [0, 0, 0]),
-        ("fourth", [0, 0, 1]),
+    slots = bins.bin_slots()
+    assert [(s["address"], s["per_section"]) for s in slots] == [
+        ((0, 0, 1), 2), ((1, 0, 0), 3), ((1, 0, 1), 3), ((1, 0, 2), 3),
     ]
-    assert saved["c"][1][0][0] == []

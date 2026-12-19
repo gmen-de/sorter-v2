@@ -146,50 +146,78 @@ export async function deleteLocalProfile(baseUrl: string, filename: string): Pro
 	}
 }
 
-// ─── Resort: a profile from what went to the exit ─────────────────────────
+// ─── Resort: a profile from what is in the exit bin ───────────────────────
 
 export type ResortShape = {
 	part_id: string;
 	part_name: string | null;
 	pieces: number;
 	variants: { part_id: string; pieces: number }[];
+	// A picture of a piece of it, when one was taken.
+	preview_url: string | null;
+	// Bounding box volume of one piece in mm³ and where it is from; null when
+	// unknown.
+	box_mm3: number | null;
+	box_source: 'measured' | 'estimated' | 'unknown';
+	large: boolean;
+	// Volume of all its pieces in the exit bin, mm³ (0 when unknown).
+	volume: number;
+	// The plan's own choice: chosen, and the bin it gets.
+	included: boolean;
+	address: [number, number, number] | null;
+	bin: string | null;
+	bin_class: 'large' | 'small' | null;
 };
 
-export type ResortPreview = {
+export type ResortBin = {
+	address: [number, number, number];
+	// "l1-s4-b1": layer, section, bin.
+	bin: string;
+	bin_class: 'large' | 'small';
+};
+
+export type ResortPlan = {
 	since: string;
 	profile_name: string | null;
+	new_profile_name: string;
 	exited_pieces: number;
 	identified_pieces: number;
 	unidentified_pieces: number;
-	shape_count: number;
-	bin_count: number;
-	pieces_with_a_bin: number;
-	// Most pieces first.
+	// Shapes with fewer pieces are not chosen by the plan.
+	min_pieces: number;
+	// The bins that can be given out, in reading order (never the exit bin).
+	bins: ResortBin[];
+	can_make_profile: boolean;
+	cannot_make_profile_because: string | null;
+	// The most volume first.
 	shapes: ResortShape[];
 };
 
+export type ResortAssignment = { part_id: string; address: [number, number, number] };
+
 export type ResortResult = ApplyProfileResponse & {
 	profile_name: string;
+	web_url: string | null;
 	shape_count: number;
 	assigned_bins: number;
 	pieces_with_a_bin: number;
 	identified_pieces: number;
 };
 
-export async function fetchResortPreview(baseUrl: string): Promise<ResortPreview> {
-	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort/preview`);
-	return unwrap<ResortPreview>(res);
+export async function fetchResortPlan(baseUrl: string): Promise<ResortPlan> {
+	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort/plan`, { method: 'POST' });
+	return unwrap<ResortPlan>(res);
 }
 
-// `shapes`: the bare part numbers to put in the profile, most pieces first.
+// Shapes given the same bin share it.
 export async function createResortProfile(
 	baseUrl: string,
-	shapes: string[]
+	assignments: ResortAssignment[]
 ): Promise<ResortResult> {
 	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ shapes })
+		body: JSON.stringify({ assignments })
 	});
 	return unwrap<ResortResult>(res);
 }

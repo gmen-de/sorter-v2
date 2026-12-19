@@ -335,20 +335,28 @@ def assignable_bins(*, not_in_inventory: bool) -> list[tuple[int, int, int]]:
     return out
 
 
-def assign_ranked_categories(category_ids: list[str]) -> list[dict[str, Any]]:
-    """Give the first categories one bin each, most important first, in the
-    order assignable_bins lists them (biggest bins first). The bins left out
-    keep no category; categories past the last bin get none. Which category
-    went where, in order."""
-    targets = assignable_bins(not_in_inventory=False)
+def bin_slots() -> list[dict[str, Any]]:
+    """The bins a category may be given, each with how many bins its section
+    holds: the fewer, the larger each bin (a half section against a third).
+    Reading order (top layer first), never the exit bin."""
+    layout = getBinLayout().layers
+    slots = []
+    for li, si, bi in sorted(assignable_bins(not_in_inventory=False)):
+        slots.append({"address": (li, si, bi), "per_section": len(layout[li].sections[si])})
+    return slots
+
+
+def assign_categories_to_bins(placements: list[tuple[str, tuple[int, int, int]]]) -> int:
+    """Give each category the bin it was planned for, (category, (layer,
+    section, bin)). Bins not named keep what they have. How many were set."""
     categories = _current_bin_categories()
-    placed: list[dict[str, Any]] = []
-    for (li, si, bi), category in zip(targets, category_ids):
+    assigned = 0
+    for category, (li, si, bi) in placements:
         categories[li][si][bi] = [category]
-        placed.append({"category_id": category, "bin": [li, si, bi]})
-    if placed:
+        assigned += 1
+    if assigned:
         _apply_and_persist_bin_categories(categories)
-    return placed
+    return assigned
 
 
 def auto_assign_bins(*, overlap: bool, window_days: float = 7.0) -> dict[str, Any]:

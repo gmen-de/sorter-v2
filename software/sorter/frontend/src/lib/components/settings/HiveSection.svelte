@@ -51,6 +51,7 @@
 		url: string;
 		machine_id: string | null;
 		api_token_masked: string | null;
+		profile_api_key_masked: string | null;
 		enabled: boolean;
 		is_primary: boolean;
 		sync: SyncStatus;
@@ -85,6 +86,7 @@
 	let targetName = $state('');
 	let targetUrl = $state('');
 	let targetToken = $state('');
+	let targetProfileKey = $state('');
 	let targetEnabled = $state(true);
 
 	let regTargetName = $state('');
@@ -149,6 +151,8 @@
 						machine_id: typeof target.machine_id === 'string' ? target.machine_id : null,
 						api_token_masked:
 							typeof target.api_token_masked === 'string' ? target.api_token_masked : null,
+						profile_api_key_masked:
+							typeof target.profile_api_key_masked === 'string' ? target.profile_api_key_masked : null,
 						enabled,
 						is_primary: Boolean(target.is_primary),
 						sync: {
@@ -196,6 +200,7 @@
 					machine_id: typeof legacy.machine_id === 'string' ? legacy.machine_id : null,
 					api_token_masked:
 						typeof legacy.api_token_masked === 'string' ? legacy.api_token_masked : null,
+					profile_api_key_masked: null,
 					enabled,
 					is_primary: true,
 					sync: emptySyncStatus(enabled)
@@ -254,6 +259,7 @@
 		targetName = target?.name ?? '';
 		targetUrl = target?.url ?? '';
 		targetToken = '';
+		targetProfileKey = '';
 		targetEnabled = target?.enabled ?? true;
 	}
 
@@ -357,6 +363,8 @@
 					name: targetName.trim(),
 					url: targetUrl.trim(),
 					api_token: targetToken.trim(),
+					// Empty keeps the saved key.
+					profile_api_key: targetProfileKey.trim() || null,
 					enabled: targetEnabled
 				})
 			});
@@ -656,7 +664,12 @@
 							items={[
 								{ label: 'Server', value: target.url, mono: true },
 								{ label: 'Machine ID', value: target.machine_id ?? 'None', mono: true },
-								{ label: 'Token', value: target.api_token_masked ?? 'None', mono: true }
+								{ label: 'Token', value: target.api_token_masked ?? 'None', mono: true },
+								{
+									label: 'Profile key',
+									value: target.profile_api_key_masked ?? 'None',
+									mono: true
+								}
 							]}
 						/>
 					</div>
@@ -704,6 +717,18 @@
 							id="hive-target-token"
 							type="password"
 							bind:value={targetToken}
+							class="font-mono"
+						/>
+					</Field>
+					<Field
+						label="Profile API key"
+						for="hive-target-profile-key"
+						help="Optional. A Hive API key with profile read and write access (Hive, Settings, API keys), so this machine can make profiles on Hive itself, like the ones for sorting the leftovers. Leave it empty to keep the saved key."
+					>
+						<Input
+							id="hive-target-profile-key"
+							type="password"
+							bind:value={targetProfileKey}
 							class="font-mono"
 						/>
 					</Field>

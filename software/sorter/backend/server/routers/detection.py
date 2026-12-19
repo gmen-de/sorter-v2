@@ -274,6 +274,8 @@ class HiveTargetPayload(BaseModel):
     name: str = ""
     url: str = ""
     api_token: str = ""
+    # None keeps what is saved, "" removes it, a key replaces it.
+    profile_api_key: str | None = None
     enabled: bool = False
 
 
@@ -409,6 +411,7 @@ def get_hive_config() -> Dict[str, Any]:
                 "url": target.get("url", ""),
                 "machine_id": target.get("machine_id"),
                 "api_token_masked": _mask_hive_token(target.get("api_token")),
+                "profile_api_key_masked": _mask_hive_token(target.get("profile_api_key")),
                 "enabled": bool(target.get("enabled", False)),
                 "is_primary": target["id"] == primary_target_id,
                 "sync": _hive_sync_status(target),
@@ -445,6 +448,11 @@ def save_hive_config(payload: HiveTargetPayload) -> Dict[str, Any]:
         "machine_id": existing.get("machine_id") if existing else None,
         "enabled": payload.enabled,
     }
+    profile_api_key = payload.profile_api_key
+    if profile_api_key is None or profile_api_key.endswith("..."):
+        profile_api_key = existing.get("profile_api_key") if existing else None
+    if profile_api_key and profile_api_key.strip():
+        next_target["profile_api_key"] = profile_api_key.strip()
 
     if existing is None:
         targets.append(next_target)

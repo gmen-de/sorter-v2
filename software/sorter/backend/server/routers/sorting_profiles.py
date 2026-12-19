@@ -8,7 +8,7 @@ import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -18,11 +18,24 @@ from bin_layout_store import get_exit_bin
 from local_state import get_hive_config, get_sorting_profile_sync_state, set_sorting_profile_sync_state
 from server import shared_state
 from server.hive_models import HiveClient, HiveError
-from resort_profile import buildArtifact, groupByShape, parseTimestamp, resortNames
+from hive_profile_writer import HiveProfileError, createProfile, profileNames, writeTarget
+from resort_profile import (
+    MIN_PIECES,
+    binLabel,
+    boxVolumeMm3,
+    buildHiveDocument,
+    estimateBoxMm3,
+    groupByShape,
+    groupPlacements,
+    isLarge,
+    nextRunName,
+    parseTimestamp,
+    planPlacement,
+)
 from sorting_profile import profileSummary
 from server.routers.bins import (
-    assign_ranked_categories,
-    assignable_bins,
+    assign_categories_to_bins,
+    bin_slots,
     clear_bin_category_assignments,
     _current_bin_categories,
     _apply_and_persist_bin_categories,
@@ -751,7 +764,13 @@ def upload_local_sorting_profile(payload: UploadLocalSortingProfilePayload) -> d
     }
 
 
-# ─── Resort: a profile from what went to the exit ──────────────────────────
+# ─── Resort: a profile from what is in the exit bin ────────────────────────
+
+# The most shapes whose size is looked up: one lookup each, from Hive or the
+# local cache. The ones that could bring the most volume go first (by the
+# size their name gives); the rest are sized by their name alone.
+_RESORT_MAX_LOOKUPS = 200
+_RESORT_LOOKUP_CHUNK = 50
 
 
 def _resort_since() -> tuple[float, dict[str, Any]]:
@@ -765,98 +784,209 @@ def _resort_since() -> tuple[float, dict[str, Any]]:
 
 
 def _resort_shapes(since: float) -> tuple[list[dict[str, Any]], int, int]:
-    """The shapes that went to the exit since ``since``, most pieces first;
-    the exited pieces that had a part number, and those that had none."""
+    """The shapes in the exit bin since ``since``, most pieces first, each
+    with a ``preview_url`` when a piece of it had a picture; the exited pieces
+    that had a part number, and those that had none."""
     import piece_records
 
-    counts = piece_records.exitedPartCountsSince(since)
+    exit_cfg = get_exit_bin()
+    exit_key = (
+        (exit_cfg["layer_index"], exit_cfg["section_index"], exit_cfg["bin_index"])
+        if isinstance(exit_cfg, dict)
+        else None
+    )
+    counts = piece_records.exitedPartCountsSince(since, exit_key)
+    previews = counts.get("previews") or {}
     shapes = groupByShape(counts["parts"])
+    for shape in shapes:
+        shape["preview_url"] = previews.get(shape["part_id"]) or next(
+            (previews[v["part_id"]] for v in shape["variants"] if v["part_id"] in previews), None
+        )
     return shapes, sum(shape["pieces"] for shape in shapes), counts["unidentified"]
 
 
-@router.get("/api/sorting-profiles/resort/preview")
-def preview_resort_profile() -> dict[str, Any]:
-    """What a resort profile made now would hold: the shapes that went to the
-    exit since the running profile was put in place, and how many bins they
-    would get. Nothing changes."""
+def _shape_box(shape: dict[str, Any]) -> tuple[Optional[float], str]:
+    """A shape's bounding box volume and where it is from: measured (Hive's
+    dimensions of its own part number, else of its most seen variant),
+    estimated (from the stud count in its name) or unknown."""
+    import hive_metadata
+
+    gc = shared_state.gc_ref
+    candidates = [shape["part_id"]] + [v["part_id"] for v in shape["variants"] if v["part_id"] != shape["part_id"]][:2]
+    for part in candidates:
+        try:
+            volume = boxVolumeMm3(hive_metadata.getPieceMetadata(gc, part, None))
+        except Exception:
+            volume = None
+        if volume is not None:
+            return volume, "measured"
+    estimate = estimateBoxMm3(shape.get("part_name"))
+    return estimate, ("estimated" if estimate is not None else "unknown")
+
+
+def _size(shape: dict[str, Any], volume: Optional[float], source: str) -> None:
+    shape["box_mm3"] = round(volume) if volume is not None else None
+    shape["box_source"] = source
+    shape["large"] = isLarge(volume)
+    shape["volume"] = round(volume * shape["pieces"]) if volume is not None else 0
+
+
+def _measure(shapes: list[dict[str, Any]]) -> None:
+    """Set ``box_mm3``, ``box_source``, ``large`` and ``volume`` (the exit
+    bin's pieces of the shape together) on each shape. The shapes that could
+    bring the most volume are looked up in Hive; the others are sized by their
+    name."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    for shape in shapes:
+        guess = estimateBoxMm3(shape.get("part_name"))
+        _size(shape, guess, "estimated" if guess is not None else "unknown")
+    worth = sorted(
+        (shape for shape in shapes if shape["pieces"] >= MIN_PIECES),
+        key=lambda shape: (-shape["volume"], -shape["pieces"]),
+    )[:_RESORT_MAX_LOOKUPS]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for start in range(0, len(worth), _RESORT_LOOKUP_CHUNK):
+            chunk = worth[start : start + _RESORT_LOOKUP_CHUNK]
+            for shape, (volume, source) in zip(chunk, pool.map(_shape_box, chunk)):
+                if source == "measured":
+                    _size(shape, volume, source)
+
+
+def _resort_target_state() -> tuple[bool, Optional[str]]:
+    """(a Hive key to make profiles with is saved, why not)."""
+    try:
+        writeTarget()
+    except HiveProfileError as exc:
+        return False, exc.message
+    return True, None
+
+
+@router.post("/api/sorting-profiles/resort/plan")
+def plan_resort_profile() -> dict[str, Any]:
+    """What a resort profile made now would hold: every shape in the exit bin
+    since the running profile was put in place, with its picture, size and
+    pieces, the most volume first; the bins to choose from; and the plan's own
+    choice (``included`` and ``address``): large shapes in the large bins,
+    small ones in the small bins, small ones also in large bins that stay
+    free. Nothing changes."""
     since, sync_state = _resort_since()
     shapes, pieces, unidentified = _resort_shapes(since)
-    bins = len(assignable_bins(not_in_inventory=False))
+    _measure(shapes)
+    shapes.sort(key=lambda shape: (-shape["volume"], -shape["pieces"], shape["part_id"]))
+    slots = bin_slots()
+    placed, _ = planPlacement(shapes, slots, MIN_PIECES)
+    where = {shape["part_id"]: shape for shape in placed}
+    for shape in shapes:
+        hit = where.get(shape["part_id"])
+        shape["included"] = hit is not None
+        shape["address"] = list(hit["address"]) if hit else None
+        shape["bin"] = binLabel(hit["address"]) if hit else None
+        shape["bin_class"] = hit["bin_class"] if hit else None
+    biggest = min((slot["per_section"] for slot in slots), default=0)
+    bins = [
+        {
+            "address": list(slot["address"]),
+            "bin": binLabel(slot["address"]),
+            "bin_class": "large" if slot["per_section"] == biggest else "small",
+        }
+        for slot in slots
+    ]
+    has_key, key_problem = _resort_target_state()
+    profile_name = sync_state.get("profile_name")
     return {
         "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat(),
-        "profile_name": sync_state.get("profile_name"),
+        "profile_name": profile_name,
+        "new_profile_name": nextRunName(profile_name, set()),
         "exited_pieces": pieces + unidentified,
         "identified_pieces": pieces,
         "unidentified_pieces": unidentified,
-        "shape_count": len(shapes),
-        "bin_count": bins,
-        # The pieces whose shape gets a bin of its own.
-        "pieces_with_a_bin": sum(shape["pieces"] for shape in shapes[:bins]),
+        "min_pieces": MIN_PIECES,
+        "bins": bins,
+        "can_make_profile": has_key,
+        "cannot_make_profile_because": key_problem,
         "shapes": shapes,
     }
 
 
-class CreateResortProfilePayload(BaseModel):
-    # The shapes (bare part numbers, as the preview lists them) to put in the
-    # profile; None takes every one. The rest go to the exit again.
-    shapes: list[str] | None = None
+class ResortAssignment(BaseModel):
+    # A shape's bare part number, as the plan lists it, and the bin it is
+    # given: (layer, section, bin). Shapes given the same bin share it.
+    part_id: str
+    address: list[int]
+
+
+class ResortCreatePayload(BaseModel):
+    assignments: list[ResortAssignment]
 
 
 @router.post("/api/sorting-profiles/resort")
-def create_resort_profile(payload: CreateResortProfilePayload | None = None) -> dict[str, Any]:
-    """Make the resort profile, keep it as a local profile and put it in
-    place: the bins are emptied and the shapes with the most pieces get one
-    bin each, the biggest bins first."""
+def create_resort_profile(payload: ResortCreatePayload) -> dict[str, Any]:
+    """Make the resort profile on Hive from the shapes and bins chosen, put it
+    in place and give each bin its shapes. The bins' assignments are emptied
+    first."""
     if shared_state.gc_ref is None:
         raise HTTPException(status_code=500, detail="Global config not initialized.")
     since, sync_state = _resort_since()
     shapes, pieces, unidentified = _resort_shapes(since)
-    if payload is not None and payload.shapes is not None:
-        chosen = set(payload.shapes)
-        shapes = [shape for shape in shapes if shape["part_id"] in chosen]
-        pieces = sum(shape["pieces"] for shape in shapes)
-    if not shapes:
-        raise HTTPException(status_code=400, detail="No identified piece went to the exit since this profile was put in place, or none was chosen.")
+    by_id = {shape["part_id"]: shape for shape in shapes}
+    free = {tuple(slot["address"]) for slot in bin_slots()}
+    placed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in payload.assignments:
+        shape = by_id.get(item.part_id)
+        address = tuple(item.address)
+        if shape is None:
+            raise HTTPException(status_code=400, detail=f"{item.part_id} is not in the exit bin.")
+        if item.part_id in seen:
+            raise HTTPException(status_code=400, detail=f"{item.part_id} is chosen twice.")
+        if len(address) != 3 or address not in free:
+            raise HTTPException(status_code=400, detail=f"{item.part_id} is given a bin that cannot be used.")
+        seen.add(item.part_id)
+        placed.append({**shape, "address": address})
+    if not placed:
+        raise HTTPException(status_code=400, detail="No part was chosen.")
+    placed.sort(key=lambda shape: (shape["address"], -shape["pieces"], shape["part_id"]))
+    groups = groupPlacements(placed)
+    placed_pieces = sum(shape["pieces"] for shape in placed)
+    try:
+        target = writeTarget()
+        name = nextRunName(sync_state.get("profile_name"), profileNames(target))
+        document = buildHiveDocument(
+            placed,
+            name=name,
+            description=(
+                f"{len(placed)} part shapes in {len(groups)} bins, from the {pieces} pieces that were in the exit "
+                f"bin under {sync_state.get('profile_name') or 'the last profile'}. Colour and mold version do not matter."
+            ),
+        )
+        created = createProfile(
+            target, document, f"Made on the machine from the exit bin of {sync_state.get('profile_name') or 'the last profile'}"
+        )
+    except HiveProfileError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
 
-    previous_resort = None
-    path = _active_profile_path()
-    if path and os.path.exists(path):
-        try:
-            previous_resort = profileSummary(path).get("resort")
-        except (OSError, ValueError):
-            previous_resort = None
-    original, name, round_ = resortNames(sync_state.get("profile_name"), previous_resort)
-    now = datetime.now(timezone.utc).isoformat()
-    artifact = buildArtifact(
-        shapes,
-        name=name,
-        description=(
-            f"{len(shapes)} part shapes from {pieces} pieces that went to the exit under "
-            f"{sync_state.get('profile_name') or 'the last profile'}. Colour and mold version do not matter."
-        ),
-        resort={
-            "of": original,
-            "round": round_,
-            "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat(),
-            "created_at": now,
-            "pieces": pieces,
-            "unidentified_pieces": unidentified,
-        },
+    version = created.get("latest_version") if isinstance(created.get("latest_version"), dict) else {}
+    applied = apply_sorting_profile(
+        ApplySortingProfilePayload(
+            target_id=target["id"],
+            profile_id=created["id"],
+            profile_name=created.get("name") or name,
+            version_id=version.get("id"),
+            version_number=version.get("version_number"),
+            version_label=version.get("label"),
+            preassign_mode="empty",
+        )
     )
-    dest = _unique_local_path(name)
-    _atomic_write_json(str(dest), artifact)
-
-    applied = apply_local_sorting_profile(
-        ApplyLocalSortingProfilePayload(filename=dest.name, preassign_mode="empty")
-    )
-    placed = assign_ranked_categories([rule["id"] for rule in artifact["rules"]])
+    assigned = assign_categories_to_bins([(group["category"], group["address"]) for group in groups])
     return {
         **applied,
-        "filename": dest.name,
-        "profile_name": name,
-        "shape_count": len(shapes),
-        "assigned_bins": len(placed),
-        "pieces_with_a_bin": sum(shape["pieces"] for shape in shapes[: len(placed)]),
+        "profile_id": created["id"],
+        "profile_name": created.get("name") or name,
+        "web_url": created.get("web_url"),
+        "shape_count": len(placed),
+        "assigned_bins": assigned,
+        "pieces_with_a_bin": placed_pieces,
         "identified_pieces": pieces,
     }
 

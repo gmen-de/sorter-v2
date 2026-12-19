@@ -128,6 +128,11 @@ def _normalize_hive_target(raw: Any, index: int) -> dict[str, Any] | None:
     }
     if isinstance(machine_id, str) and machine_id.strip():
         target["machine_id"] = machine_id.strip()
+    # A Hive API key with profile write access, for the profiles this machine
+    # makes itself (the machine token only reads and applies them).
+    profile_api_key = raw.get("profile_api_key")
+    if isinstance(profile_api_key, str) and profile_api_key.strip():
+        target["profile_api_key"] = profile_api_key.strip()
     return target
 
 
@@ -306,6 +311,9 @@ def get_hive_config() -> dict[str, Any] | None:
             if not is_encrypted(token):
                 had_plaintext_token = True
             target["api_token"] = decrypt_str(token)
+        key = target.get("profile_api_key")
+        if isinstance(key, str) and key:
+            target["profile_api_key"] = decrypt_str(key)
 
     # Migrate legacy plaintext tokens to encrypted form on first read.
     if had_plaintext_token and config.get("targets"):
@@ -322,6 +330,9 @@ def set_hive_config(config: dict[str, Any]) -> None:
         token = target.get("api_token")
         if isinstance(token, str) and token:
             target["api_token"] = encrypt_str(token)
+        key = target.get("profile_api_key")
+        if isinstance(key, str) and key:
+            target["profile_api_key"] = encrypt_str(key)
     _write_state(_STATE_KEY_HIVE, normalized)
 
 
