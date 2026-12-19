@@ -543,6 +543,20 @@
 		return exitBinStore.label(bin[0], bin[1], bin[2]);
 	}
 
+	// A terminal piece with no destination_bin was never booked anywhere real
+	// (unidentified, multi-drop, or too-big) and is displayed as the exit bin
+	// everywhere else in this file (see the compact-view bin label above) —
+	// same call here, so the row tint agrees with what the row's own text says.
+	function goesToExitBin(obj: KnownObjectData): boolean {
+		if (!obj.destination_bin) return true;
+		return exitBinStore.is(...obj.destination_bin);
+	}
+
+	function terminalRowTint(obj: KnownObjectData, phase: LifecyclePhase): string {
+		if (phase !== 'distributed') return '';
+		return goesToExitBin(obj) ? 'bg-danger-soft' : 'bg-success-soft';
+	}
+
 	function confidenceClass(conf: number): string {
 		// Four grades: 90 and up is good, 80 to 89 fair, 60 to 79 marginal
 		// (the fair color, fainter), below 60 poor.
@@ -685,7 +699,10 @@
 
 	<a
 		href={`/tracked/${obj.uuid}`}
-		class="block px-3 {compact ? 'py-1.5' : 'py-2.5'} transition-colors hover:bg-hover"
+		class="block px-3 {compact ? 'py-1.5' : 'py-2.5'} {terminalRowTint(
+			obj,
+			phase
+		)} transition-colors hover:bg-hover"
 		onmouseenter={() => startHover(obj.uuid)}
 		onmouseleave={endHover}
 	>
@@ -899,7 +916,10 @@
 	{@const shown = thumbs.slice(0, MULTI_DROP_STACK_MAX)}
 	{@const extra = pieces.length - shown.length}
 
-	<a href={`/tracked/${obj.uuid}`} class="block px-3 py-2.5 transition-colors hover:bg-hover">
+	<a
+		href={`/tracked/${obj.uuid}`}
+		class="block px-3 py-2.5 {terminalRowTint(obj, phase)} transition-colors hover:bg-hover"
+	>
 		<div class="flex items-center gap-3">
 			<!-- Crops from the drop, overlapped into one stack so the whole event
 			     reads as one object rather than N alarming rows. -->

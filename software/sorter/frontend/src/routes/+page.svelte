@@ -161,7 +161,11 @@
 		     column beside takes the rest of the width. See the design system's
 		     docs/layout.md, the dashboard layout. Each row of cameras also has
 		     its status bars under the pictures: --status is one bar and the gap
-		     above it, and the height left for pictures is less two of those. -->
+		     above it, and the height left for pictures is less two of those. C2 and
+		     C3 are drawn at three quarters of their half of the row (w-3/4): they
+		     are only watched, and the height they give up keeps the page from
+		     scrolling. The sum above still counts them at full size, which is the
+		     margin. -->
 		<div
 			class="flex min-h-0 flex-1 flex-col gap-(--gap-panels) p-4 sm:p-6 lg:flex-row lg:justify-center lg:[container-type:size]"
 			style="--feed: 0.5625; --status: calc(var(--size-control-sm) + 0.5rem)"
@@ -170,7 +174,7 @@
 				class="grid grid-cols-1 gap-(--gap-panels) md:grid-cols-2 lg:w-(--cameras) lg:shrink-0 lg:self-start"
 				style="--cameras: min(100cqw - 19rem - var(--gap-panels), (100cqh - 2 * var(--size-control-lg) - 2 * var(--status) - (1 - var(--feed) / 2) * var(--gap-panels)) / (1.5 * var(--feed)))"
 			>
-				<div class="flex flex-col gap-2">
+				<div class="flex w-3/4 flex-col gap-2 justify-self-center">
 					<CameraFeed
 						camera="c_channel_2"
 						label={cameraLabel('c_channel_2')}
@@ -183,7 +187,7 @@
 					</CameraFeed>
 					<ChannelStatusBar stateMachines={channelStateMachines} machineKey="feeder_ch2" />
 				</div>
-				<div class="flex flex-col gap-2">
+				<div class="flex w-3/4 flex-col gap-2 justify-self-center">
 					<CameraFeed
 						camera="c_channel_3"
 						label={cameraLabel('c_channel_3')}
@@ -301,6 +305,13 @@
 							<RecentObjects />
 						</CollapsibleSection>
 					{/if}
+				</div>
+				<div class="max-lg:order-last lg:contents">
+					<CollapsibleSection title="C-channel 1" storageKey="c1Controls">
+						<div class="flex flex-wrap items-center gap-3 p-(--pad-panel)">
+							<CameraChannelControls stepperKey="c_channel_1" />
+						</div>
+					</CollapsibleSection>
 				</div>
 				<div class="max-lg:order-last lg:contents">
 					<CollapsibleSection title="Runtime" storageKey="runtimeTabs">
