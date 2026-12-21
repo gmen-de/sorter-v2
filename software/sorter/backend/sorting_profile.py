@@ -55,6 +55,14 @@ def base_part_ids(part_id: str) -> list[str]:
             return bases
 
 
+def shapeCategory(part_id: str) -> str:
+    """The category of a part that sorts by shape: its part number with every
+    suffix (print, sticker, assembly, mold letter) taken off, so 3001, 3001a
+    and 3001pr0001 are one category whatever their colour."""
+    bases = base_part_ids(part_id)
+    return bases[-1] if bases else str(part_id)
+
+
 def _flat_lookup(part_to_category: dict[str, Any], part_id: str, color_id: str) -> Optional[str]:
     for part in (str(part_id), *base_part_ids(part_id)):
         for key in (f"{color_id}-{part}", f"{ANY_COLOR}-{part}"):
@@ -122,7 +130,15 @@ class ProfileRouter:
                     return self.fallback_map[candidate]
         if self.fallback_by == "color" and color is not None:
             return f"color_{color}"
+        if self.fallback_by == "shape":
+            return shapeCategory(part)
         return self.default
+
+    @property
+    def sortsByShape(self) -> bool:
+        """True when every part no rule claims is its own category: the bare
+        shape, whatever its colour or mold version."""
+        return self.fallback_by == "shape"
 
     def _matchRule(
         self,
@@ -204,6 +220,12 @@ class SortingProfile(ABC):
         """The kit tracker whose counts decide when a kit passes pieces on;
         a profile without kits ignores it."""
         return None
+
+    @property
+    def sortsByShape(self) -> bool:
+        """True for an auto profile: each shape takes the next free bin and
+        keeps it; once every bin is taken the rest goes to the exit bin."""
+        return False
 
     # Optional price-based override: a profile may declare a high_value_routing
     # block that reroutes any piece whose Hive moving-average price clears a
@@ -293,6 +315,10 @@ class JsonSortingProfile(SortingProfile):
     def setKitProgress(self, tracker: Any) -> None:
         """The kit tracker whose counts decide when a kit passes pieces on."""
         self._kit_is_full = tracker.isFull if tracker is not None else None
+
+    @property
+    def sortsByShape(self) -> bool:
+        return self._router is not None and self._router.sortsByShape
 
     def getCategoryIdForPart(self, part_id: str, color_id: str = "any_color") -> str:
         if self._router is not None:

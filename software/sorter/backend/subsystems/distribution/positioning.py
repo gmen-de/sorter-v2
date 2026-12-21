@@ -223,10 +223,14 @@ class Positioning(BaseState):
                     occupancy_state="positioning.passthrough_loose_piece",
                 )
 
+            by_shape = getattr(self.sorting_profile, "sortsByShape", False) is True
             address = self._trainingBinAddress()
             if address is None:
                 address, _ = self._findOrAssignBinForCategory(
-                    category_id, not_in_inventory=route_not_in_inventory
+                    category_id,
+                    not_in_inventory=route_not_in_inventory,
+                    piece_max_mm=piece.max_dimension_mm,
+                    one_category_per_bin=by_shape,
                 )
             if address is None and self._servo_bus_pause_enqueued:
                 # Fatal: the servo bus is offline, so every layer is
@@ -239,8 +243,11 @@ class Positioning(BaseState):
                 # MISC is the intentional reject/default category. It should
                 # pass through to the bottom tray without claiming a real bin
                 # and without raising the operator no-bin incident.
+                # An auto profile runs out of bins on purpose: what has none
+                # goes to the exit bin without stopping the machine.
                 if (
-                    category_id != MISC_CATEGORY
+                    not by_shape
+                    and category_id != MISC_CATEGORY
                     and not self._consumeNoBinPassthroughApproval(piece)
                     and self._raiseNoBinAvailableIncident(piece, category_id)
                 ):
@@ -514,6 +521,14 @@ class Positioning(BaseState):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
                 return float(value)
         return None
+
+    def _fitsLayerLimit(self, piece_max_mm: Optional[float], layer_index: int) -> bool:
+        """False when the piece is measured and wider than the layer takes.
+        Unmeasured pieces fit everywhere."""
+        layer_max = self._layerMaxDimensionMm(layer_index)
+        if layer_max is None or not isinstance(piece_max_mm, (int, float)) or isinstance(piece_max_mm, bool):
+            return True
+        return float(piece_max_mm) <= layer_max
 
     def _exceedsLayerMaxDimension(self, piece, layer_index: int) -> bool:
         layer_max = self._layerMaxDimensionMm(layer_index)
@@ -1101,7 +1116,11 @@ class Positioning(BaseState):
         return address
 
     def _findOrAssignBinForCategory(
-        self, category_id: str, not_in_inventory: bool = False
+        self,
+        category_id: str,
+        not_in_inventory: bool = False,
+        piece_max_mm: Optional[float] = None,
+        one_category_per_bin: bool = False,
     ) -> tuple[Optional[BinAddress], bool]:
         # ``not_in_inventory`` selects which bin pool to search. Pieces absent
         # from the active .bsx route only among bins flagged not-in-inventory;
@@ -1118,6 +1137,8 @@ class Positioning(BaseState):
         # the whole scan; the pick happens after the loop.
         matching_candidates: list[BinAddress] = []
         first_unassigned: Optional[tuple[BinAddress, "Bin"]] = None
+        # The layer limit of first_unassigned (None = no limit, the widest).
+        first_unassigned_limit: Optional[float] = None
         # Least-loaded shared-bin candidate, used only when every bin is
         # already assigned and multi-category bins are enabled: (num_categories,
         # piece_count, address, bin). Picking the bin with the fewest categories
@@ -1180,8 +1201,17 @@ class Positioning(BaseState):
                         full_bins += 1
                     if (layer_idx, section_idx, bin_idx) == exit_key:
                         continue
-                    if not b.category_ids and first_unassigned is None:
-                        first_unassigned = (address, b)
+                    if not b.category_ids and self._fitsLayerLimit(piece_max_mm, layer_idx):
+                        # A new category takes the tightest layer the piece
+                        # fits, so the wide bins stay free for wide pieces.
+                        limit = self._layerMaxDimensionMm(layer_idx)
+                        tighter = (
+                            first_unassigned is None
+                            or (limit is not None and (first_unassigned_limit is None or limit < first_unassigned_limit))
+                        )
+                        if tighter:
+                            first_unassigned = (address, b)
+                            first_unassigned_limit = limit
                     if (
                         category_id != MISC_CATEGORY
                         and b.category_ids
@@ -1235,6 +1265,7 @@ class Positioning(BaseState):
         if (
             category_id != MISC_CATEGORY
             and best_combine is not None
+            and not one_category_per_bin
             and (not_in_inventory or _allowMultiCategoryBins())
         ):
             _, _, address, b = best_combine
@@ -1253,7 +1284,7 @@ class Positioning(BaseState):
             # to MISC. Otherwise it returns None and the piece passes
             # through to the discard bucket. Not-in-inventory pieces never fall
             # back to a normal MISC bin — they stay in their pool or pass through.
-            return self._findOrAssignBinForCategory(MISC_CATEGORY)
+            return self._findOrAssignBinForCategory(MISC_CATEGORY, piece_max_mm=piece_max_mm)
 
         self.logger.info(
             f"Positioning: MISC has no assigned bin — passthrough to discard bucket "
