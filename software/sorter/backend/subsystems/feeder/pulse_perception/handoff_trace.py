@@ -203,6 +203,9 @@ class FeedTrace:
         if trace is None and allowed:
             self._open = {"channel": 1, "allowed_at": now, "pulses": 0, "pulsed_deg": 0.0, "worst_case_pulses": 0}
 
+    def pulsesSinceLanding(self) -> int:
+        return int(self._open["pulses"]) if self._open is not None else 0
+
     def notePulse(self, deg: float, worst_case: bool) -> None:
         trace = self._open
         if trace is None:

@@ -61,6 +61,10 @@ class PulsePerceptionConfig:
     # Stop C2's / C3's exit move the moment the piece it pushes is confirmed
     # fallen, instead of letting it run to its end.
     exit_stop_on_fall: bool = True
+    # Stop C3's exit move when C4 stops being ready (it has seen the previous piece
+    # land and turns) before the piece C3 pushes has fallen: otherwise that piece
+    # lands on C4 beside the one it is turning off the drop zone.
+    ch3_stop_push_when_busy: bool = True
     # The arc of each channel's ring that its camera cannot see (sections,
     # start -> end in the travel direction; equal = none). A piece that
     # vanishes where it starts is expected where it ends, and the channel keeps
@@ -73,6 +77,11 @@ class PulsePerceptionConfig:
     # whenever C2's drop zone is clear.
     ch1_pulse_output_deg: float = 1.0
     ch1_pulse_pause_ms: int = 300
+    # When C1 has pulsed this many times without a new piece landing on C2, each
+    # further such run of pulses makes the pulse one base step longer, up to
+    # c1_escalate_max_factor times the base. 0 = off. Resets when a piece lands.
+    c1_escalate_after_pulses: int = 0
+    c1_escalate_max_factor: float = 4.0
     # Worst-case escape hatch. C1 has no camera, so a long piece can rest on it
     # while still overhanging into C2's drop zone: C2 reads that spot as
     # occupied forever (the piece never actually lands there) and C1 freezes
@@ -166,6 +175,7 @@ FIELD_META: list[dict] = [
     {"section": "Exit pulse", "key": "ch2_exit_overshoot_deg", "label": "C2: push the lead this far past its drop (deg)", "type": "float", "default": _DEFAULTS.ch2_exit_overshoot_deg, "description": "An exit push moves the lead piece only this far past where it drops, instead of the whole longest exit move, so nothing is left of the push to carry the next piece after it. 0 = off."},
     {"section": "Exit pulse", "key": "ch3_exit_overshoot_deg", "label": "C3: push the lead this far past its drop (deg)", "type": "float", "default": _DEFAULTS.ch3_exit_overshoot_deg, "description": "The same for C3's exit onto the classification channel: a push carries the lead only this far past where it drops. 0 = off."},
     {"section": "Exit pulse", "key": "exit_stop_on_fall", "label": "Stop the exit move when the piece has fallen", "type": "bool", "default": _DEFAULTS.exit_stop_on_fall, "description": "When the piece C2 or C3 is pushing off is confirmed fallen, the exit move in progress is stopped at once instead of running to its end, so it does not carry the next piece along."},
+    {"section": "Exit pulse", "key": "ch3_stop_push_when_busy", "label": "Stop C3's exit move when C4 turns busy", "type": "bool", "default": _DEFAULTS.ch3_stop_push_when_busy, "description": "C3 starts pushing a piece off while C4 reports ready. If C4 then sees the previous piece land and turns (ready goes false) before this piece has fallen, the push in progress is stopped at once instead of running to its end, so the piece does not land on C4 beside the one being turned off the drop zone. The rest of the push is done when C4 is ready again."},
     {"section": "Out of view", "key": "ch2_blind_arc_start_deg", "label": "C2 unseen arc start (deg)", "type": "float", "default": _DEFAULTS.ch2_blind_arc_start_deg, "description": "Where pieces on C2 go out of the camera's picture, in the channel's zone angles. Equal start and end: C2's camera sees its whole ring."},
     {"section": "Out of view", "key": "ch2_blind_arc_end_deg", "label": "C2 unseen arc end (deg)", "type": "float", "default": _DEFAULTS.ch2_blind_arc_end_deg, "description": "Where pieces on C2 come back into the picture. While a piece is out of view between the two, C2 keeps advancing, never so far it could pass the staging zone unseen."},
     {"section": "Out of view", "key": "ch3_blind_arc_start_deg", "label": "C3 unseen arc start (deg)", "type": "float", "default": _DEFAULTS.ch3_blind_arc_start_deg, "description": "Where pieces on C3 go out of the camera's picture, in the channel's zone angles. Equal start and end: C3's camera sees its whole ring."},
@@ -173,6 +183,8 @@ FIELD_META: list[dict] = [
     {"section": "Exit pulse", "key": "exit_pulse_pause_ms", "label": "Exit pause between pulses (ms)", "type": "int", "default": _DEFAULTS.exit_pulse_pause_ms, "description": "Pause after each exit pulse so the downstream channel registers the piece before another nudge."},
     {"section": "C1 (bulk)", "key": "ch1_pulse_output_deg", "label": "C1 bulk pulse distance (output deg)", "type": "float", "default": _DEFAULTS.ch1_pulse_output_deg, "description": "C1 (bulk) has no camera — it just pulses forward this far whenever C2's drop zone is clear."},
     {"section": "C1 (bulk)", "key": "ch1_pulse_pause_ms", "label": "C1 pause between pulses (ms)", "type": "int", "default": _DEFAULTS.ch1_pulse_pause_ms, "description": "Pause between C1 bulk pulses."},
+    {"section": "C1 (bulk)", "key": "c1_escalate_after_pulses", "label": "C1 escalate after (pulses without a landing)", "type": "int", "default": _DEFAULTS.c1_escalate_after_pulses, "description": "After this many C1 pulses with no new piece landing on C2, each further run of this many pulses makes the pulse one base step longer (up to the max factor). Resets when a piece lands. 0 = off (the default)."},
+    {"section": "C1 (bulk)", "key": "c1_escalate_max_factor", "label": "C1 escalate max factor", "type": "float", "default": _DEFAULTS.c1_escalate_max_factor, "description": "Longest C1 pulse while escalating, as a multiple of the C1 bulk pulse distance."},
     {"section": "C1 (bulk)", "key": "c1_worst_case_enabled", "label": "C1 worst-case override", "type": "bool", "default": _DEFAULTS.c1_worst_case_enabled, "description": "C1 has no camera: a long piece can rest on it while still overhanging into C2's drop zone, which then reads as occupied forever and freezes C1. When C2's drop zone has stayed occupied this long AND C3 and C4 have both run empty the whole time (so the whole line below has genuinely dried up, not just one slow piece passing through), pulse C1 anyway until C2 holds enough pieces again. Off by default."},
     {"section": "C1 (bulk)", "key": "c1_worst_case_stuck_s", "label": "C1 worst-case: C2 stuck for (s)", "type": "float", "default": _DEFAULTS.c1_worst_case_stuck_s, "description": "How long C2's drop zone must have stayed continuously occupied, with C3 and C4 both empty the whole time, before the worst-case override starts pulsing C1 regardless."},
     {"section": "C1 (bulk)", "key": "c1_worst_case_resume_pieces", "label": "C1 worst-case: resume once C2 holds more than (pieces)", "type": "int", "default": _DEFAULTS.c1_worst_case_resume_pieces, "description": "Once the worst-case override is pulsing C1, it stops and C1 returns to its normal drop-zone gate once C2 holds more pieces than this."},

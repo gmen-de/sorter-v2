@@ -305,6 +305,8 @@ class PulsePerceptionFeeding(BaseState):
                 self._exitTrace(3).noteFall(gate3.fell_track_id, time.time())
                 self._stopOnFall(3, self.irl.c_channel_3_rotor_stepper, cfg)
             classification_ready = self._classification_ready(cfg)
+            if cfg.ch3_stop_push_when_busy and not classification_ready:
+                self._stopOnFall(3, self.irl.c_channel_3_rotor_stepper, cfg, busy=True)
             gate3_open = gate3.exitAllowed(now_mono)
             self._exitTrace(3).observe(
                 c3, states.get(4, EMPTY_STATE), classification_ready, gate3_open, time.time()
@@ -383,15 +385,19 @@ class PulsePerceptionFeeding(BaseState):
             )
             self._feedTrace().observe(c2, c1_may_feed, time.time())
             if c1_may_feed and not self._busy(stepper):
+                pulse_deg = cfg.ch1_pulse_output_deg
+                if cfg.c1_escalate_after_pulses > 0:
+                    steps = self._feedTrace().pulsesSinceLanding() // cfg.c1_escalate_after_pulses
+                    pulse_deg *= min(max(cfg.c1_escalate_max_factor, 1.0), 1 + steps)
                 if self._move(
                     "ch1_worst_case" if worst_case else "ch1",
                     1,
                     stepper,
-                    cfg.ch1_pulse_output_deg,
+                    pulse_deg,
                     cfg.ch1_pulse_pause_ms,
                     cfg,
                 ):
-                    self._feedTrace().notePulse(cfg.ch1_pulse_output_deg, worst_case)
+                    self._feedTrace().notePulse(pulse_deg, worst_case)
 
     def _unhangFromC3(self, c2, c3_drop_clear: bool, c3_action, c3_fell: bool, now: float, cfg: PulsePerceptionConfig) -> None:
         """A piece hanging off C2's exit over C3's drop zone holds C2 back (C3's
@@ -695,11 +701,14 @@ class PulsePerceptionFeeding(BaseState):
         except Exception:
             return 0.0
 
-    def _stopOnFall(self, channel: int, stepper: "StepperMotor", cfg: PulsePerceptionConfig) -> None:
+    def _stopOnFall(
+        self, channel: int, stepper: "StepperMotor", cfg: PulsePerceptionConfig, *, busy: bool = False
+    ) -> None:
         """The piece an exit push carries has fallen: stop that push now, so what
         is left of it does not carry the next piece after it onto the next
-        channel."""
-        if not cfg.exit_stop_on_fall:
+        channel. With ``busy``, the next channel has stopped being ready while
+        the push is still running: stop it for that reason instead."""
+        if not busy and not cfg.exit_stop_on_fall:
             return
         push = self.__dict__.setdefault("_exit_push", {}).pop(channel, None)
         if push is None:
@@ -720,7 +729,8 @@ class PulsePerceptionFeeding(BaseState):
         self._moved_until[channel] = now
         self.shared.feeder_moving_until[channel] = time.monotonic()
         self._busy_until[stepper._name] = time.monotonic() + max(0, cfg.exit_pulse_pause_ms) / 1000.0
-        self.gc.logger.debug(f"PulsePerception: ch{channel} exit push stopped on fall ({done:.0%} done)")
+        why = "next channel busy" if busy else "fall"
+        self.gc.logger.debug(f"PulsePerception: ch{channel} exit push stopped on {why} ({done:.0%} done)")
 
     def _exitStep(self, channel: int, state, cfg: PulsePerceptionConfig) -> ExitStep | None:
         """The exit's next move: a push, or with the lead in the opening and the

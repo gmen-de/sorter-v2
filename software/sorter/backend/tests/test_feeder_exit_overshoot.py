@@ -77,3 +77,24 @@ def test_off_it_does_not_stop() -> None:
     feeder._exit_push = {3: (now - 0.5, now + 0.5, 20.0)}
     feeder._stopOnFall(3, stepper, _cfg(exit_stop_on_fall=False))
     assert stops == []
+
+
+def test_a_push_is_stopped_when_the_next_channel_turns_busy() -> None:
+    feeder = _feeder()
+    stops = []
+    stepper = SimpleNamespace(_name="s", move_at_speed=lambda speed: stops.append(speed) or True)
+    now = time.time()
+    feeder._exit_push = {3: (now - 0.5, now + 0.5, 20.0)}
+    feeder._stopOnFall(3, stepper, _cfg(exit_stop_on_fall=False), busy=True)
+    assert stops == [0]
+    assert 3 not in feeder._exit_push
+    assert 89.0 < feeder._odometer[3] < 91.0
+
+
+def test_busy_with_no_push_in_progress_does_nothing() -> None:
+    feeder = _feeder()
+    stops = []
+    stepper = SimpleNamespace(_name="s", move_at_speed=lambda speed: stops.append(speed) or True)
+    feeder._exit_push = {}
+    feeder._stopOnFall(3, stepper, _cfg(), busy=True)
+    assert stops == [] and feeder._odometer[3] == 100.0
