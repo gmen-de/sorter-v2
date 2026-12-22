@@ -764,6 +764,29 @@ def upload_local_sorting_profile(payload: UploadLocalSortingProfilePayload) -> d
     }
 
 
+AUTO_PROFILE_FILENAME = "auto-by-shape.json"
+AUTO_PROFILE_ARTIFACT: dict[str, Any] = {
+    "name": "Auto by shape",
+    "description": (
+        "Every part shape, in any colour and mold version, gets its own bin: the first piece of a shape "
+        "takes the next free bin that fits it, later ones of that shape go to the same bin, and what finds "
+        "no free bin goes to the exit bin."
+    ),
+    "program": {"rules": [], "fallback": {"by": "shape"}, "default": "misc"},
+}
+
+
+@router.post("/api/sorting-profiles/auto")
+def activate_auto_profile() -> dict[str, Any]:
+    """Put the auto profile (one bin per part shape, handed out as shapes
+    arrive) in place and empty the bins' assignments."""
+    path = _safe_local_path(AUTO_PROFILE_FILENAME)
+    _atomic_write_json(str(path), AUTO_PROFILE_ARTIFACT)
+    return apply_local_sorting_profile(
+        ApplyLocalSortingProfilePayload(filename=AUTO_PROFILE_FILENAME, preassign_mode="empty")
+    )
+
+
 # ─── Resort: a profile from what is in the exit bin ────────────────────────
 
 # The most shapes whose size is looked up: one lookup each, from Hive or the

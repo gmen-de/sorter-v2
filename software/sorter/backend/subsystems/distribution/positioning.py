@@ -231,6 +231,7 @@ class Positioning(BaseState):
                     not_in_inventory=route_not_in_inventory,
                     piece_max_mm=piece.max_dimension_mm,
                     one_category_per_bin=by_shape,
+                    size_class=self._pieceSizeClass(piece) if by_shape else None,
                 )
             if address is None and self._servo_bus_pause_enqueued:
                 # Fatal: the servo bus is offline, so every layer is
@@ -521,6 +522,18 @@ class Positioning(BaseState):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
                 return float(value)
         return None
+
+    @staticmethod
+    def _pieceSizeClass(piece) -> str:
+        """"large" or "small", the way the resort plan tells them apart: by the
+        bounding box volume from Hive's measurements, else a guess from the
+        stud count in the part's name. Unknown counts as small."""
+        from resort_profile import boxVolumeMm3, estimateBoxMm3, isLarge
+
+        volume = boxVolumeMm3(getattr(piece, "piece_metadata", None))
+        if volume is None:
+            volume = estimateBoxMm3(getattr(piece, "part_name", None))
+        return "large" if isLarge(volume) else "small"
 
     def _fitsLayerLimit(self, piece_max_mm: Optional[float], layer_index: int) -> bool:
         """False when the piece is measured and wider than the layer takes.
@@ -1121,6 +1134,7 @@ class Positioning(BaseState):
         not_in_inventory: bool = False,
         piece_max_mm: Optional[float] = None,
         one_category_per_bin: bool = False,
+        size_class: Optional[str] = None,
     ) -> tuple[Optional[BinAddress], bool]:
         # ``not_in_inventory`` selects which bin pool to search. Pieces absent
         # from the active .bsx route only among bins flagged not-in-inventory;
@@ -1137,8 +1151,6 @@ class Positioning(BaseState):
         # the whole scan; the pick happens after the loop.
         matching_candidates: list[BinAddress] = []
         first_unassigned: Optional[tuple[BinAddress, "Bin"]] = None
-        # The layer limit of first_unassigned (None = no limit, the widest).
-        first_unassigned_limit: Optional[float] = None
         # Least-loaded shared-bin candidate, used only when every bin is
         # already assigned and multi-category bins are enabled: (num_categories,
         # piece_count, address, bin). Picking the bin with the fewest categories
@@ -1162,6 +1174,20 @@ class Positioning(BaseState):
         unreachable_bins = 0
         full_bins = 0
         bins_with_cats = 0
+
+        # The large bins are the ones of the sections that hold the fewest
+        # bins, as the resort plan counts them.
+        section_sizes = [
+            len(section.bins)
+            for layer in self.layout.layers
+            if getattr(layer, "enabled", True)
+            for section in layer.sections
+            if getattr(section, "enabled", True) and section.bins
+        ]
+        large_section_size = min(section_sizes) if section_sizes else None
+        # The rank of first_unassigned: (0 = the size class's own bins, 1 = a
+        # large bin left over for a small shape, then the layer limit).
+        first_unassigned_rank: Optional[tuple[int, float]] = None
 
         for layer_idx, layer in enumerate(self.layout.layers):
             if not getattr(layer, "enabled", True):
@@ -1202,16 +1228,21 @@ class Positioning(BaseState):
                     if (layer_idx, section_idx, bin_idx) == exit_key:
                         continue
                     if not b.category_ids and self._fitsLayerLimit(piece_max_mm, layer_idx):
-                        # A new category takes the tightest layer the piece
+                        is_large_bin = len(section.bins) == large_section_size
+                        if size_class == "large" and not is_large_bin:
+                            continue
+                        # A new category takes its own size class's bins first
+                        # (a small shape only falls back to a large bin when
+                        # no small one is left), then the tightest layer it
                         # fits, so the wide bins stay free for wide pieces.
                         limit = self._layerMaxDimensionMm(layer_idx)
-                        tighter = (
-                            first_unassigned is None
-                            or (limit is not None and (first_unassigned_limit is None or limit < first_unassigned_limit))
+                        rank = (
+                            1 if (size_class == "small" and is_large_bin and len(set(section_sizes)) > 1) else 0,
+                            limit if limit is not None else float("inf"),
                         )
-                        if tighter:
+                        if first_unassigned_rank is None or rank < first_unassigned_rank:
                             first_unassigned = (address, b)
-                            first_unassigned_limit = limit
+                            first_unassigned_rank = rank
                     if (
                         category_id != MISC_CATEGORY
                         and b.category_ids

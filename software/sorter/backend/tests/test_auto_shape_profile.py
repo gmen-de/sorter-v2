@@ -83,3 +83,57 @@ def test_a_small_piece_takes_the_tightest_layer_and_keeps_wide_ones_free() -> No
     assert _key(_assign(p, "small", size=20.0)) == (1, 0)
     assert _key(_assign(p, "small2", size=20.0)) == (1, 1)
     assert _key(_assign(p, "small3", size=20.0)) == (0, 0)
+
+
+def _sections(sizes: list[int]) -> Positioning:
+    """One layer, one section per entry holding that many bins: the fewest
+    bins are the large ones."""
+    sections = [
+        SimpleNamespace(enabled=True, bins=[SimpleNamespace(category_ids=[], not_in_inventory=False) for _ in range(n)])
+        for n in sizes
+    ]
+    layer = SimpleNamespace(enabled=True, sections=sections, max_pieces_per_bin=None, max_dimension_mm=None)
+    p = Positioning.__new__(Positioning)
+    p.layout = SimpleNamespace(layers=[layer])
+    p.chute = SimpleNamespace(isBinReachable=lambda address: True)
+    p.logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+    p._isLayerUsable = lambda index: True
+    return p
+
+
+def _by_class(p: Positioning, category: str, size_class: str):
+    with (
+        patch.object(pos, "_configuredExitBin", return_value=None),
+        patch.object(pos, "_persistBinCategories", lambda layout: None),
+        patch("bin_contents.get_current_bin_piece_counts", return_value={}),
+    ):
+        address = p._findOrAssignBinForCategory(category, one_category_per_bin=True, size_class=size_class)[0]
+    return None if address is None else (address.section_index, address.bin_index)
+
+
+def test_a_large_shape_only_takes_a_large_bin() -> None:
+    p = _sections([4, 2])
+    assert _by_class(p, "brick", "large") == (1, 0)
+    assert _by_class(p, "brick2", "large") == (1, 1)
+    assert _by_class(p, "brick3", "large") is None
+
+
+def test_a_small_shape_takes_small_bins_first_and_large_ones_only_when_they_run_out() -> None:
+    p = _sections([2, 1])
+    assert _by_class(p, "a", "small") == (0, 0)
+    assert _by_class(p, "b", "small") == (0, 1)
+    assert _by_class(p, "c", "small") == (1, 0)
+    assert _by_class(p, "d", "small") is None
+
+
+def test_the_size_class_comes_from_hive_dimensions_then_the_name() -> None:
+    brick = SimpleNamespace(
+        piece_metadata={"dimensions": {"bbox_x_mm": 16, "bbox_y_mm": 16, "bbox_z_mm": 11.2}}, part_name=None
+    )
+    plate = SimpleNamespace(piece_metadata=None, part_name="Plate 1 x 4")
+    unknown = SimpleNamespace(piece_metadata=None, part_name="Something odd")
+    named_brick = SimpleNamespace(piece_metadata=None, part_name="Brick 2 x 4")
+    assert Positioning._pieceSizeClass(brick) == "large"
+    assert Positioning._pieceSizeClass(plate) == "small"
+    assert Positioning._pieceSizeClass(unknown) == "small"
+    assert Positioning._pieceSizeClass(named_brick) == "large"

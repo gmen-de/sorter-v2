@@ -120,6 +120,11 @@ export async function applyLocalProfile(
 	return unwrap<ApplyProfileResponse>(res);
 }
 
+export async function activateAutoProfile(baseUrl: string): Promise<ApplyProfileResponse> {
+	const res = await fetch(`${baseUrl}/api/sorting-profiles/auto`, { method: 'POST' });
+	return unwrap<ApplyProfileResponse>(res);
+}
+
 export async function uploadLocalProfile(
 	baseUrl: string,
 	artifact: unknown,

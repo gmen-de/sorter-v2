@@ -20,6 +20,7 @@
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
 	import { getMachinesContext } from '$lib/machines/context';
 	import {
+		activateAutoProfile,
 		applyLocalProfile,
 		applyProfile,
 		deleteLocalProfile,
@@ -43,6 +44,7 @@
 		SortingProfileSummary
 	} from '$lib/sorting-profiles/types';
 	import RotateCw from '@lucide/svelte/icons/rotate-cw';
+	import Shapes from '@lucide/svelte/icons/shapes';
 	import Upload from '@lucide/svelte/icons/upload';
 	import { onMount } from 'svelte';
 
@@ -80,6 +82,8 @@
 	let deletingFilename = $state<string | null>(null);
 	let pendingDelete = $state<LocalSortingProfile | null>(null);
 	let localDeleteOpen = $state(false);
+	let autoOpen = $state(false);
+	let autoApplying = $state(false);
 	let binsModalOpen = $state(false);
 	let metadataLoading = $state(false);
 	let metadataError = $state<string | null>(null);
@@ -508,6 +512,24 @@
 		}
 	}
 
+	async function confirmAutoProfile() {
+		autoOpen = false;
+		autoApplying = true;
+		error = null;
+		success = null;
+		warning = null;
+		try {
+			await activateAutoProfile(baseUrl());
+			success = 'Using the auto profile. Bin assignments were reset; each part shape takes a bin as it arrives.';
+			await sortingProfileStore.reload(baseUrl());
+			await loadLibrary();
+		} catch (e: unknown) {
+			error = e instanceof Error ? e.message : 'Failed to activate the auto profile';
+		} finally {
+			autoApplying = false;
+		}
+	}
+
 	async function confirmDeleteLocal() {
 		const profile = pendingDelete;
 		if (!profile) return;
@@ -862,9 +884,14 @@
 		<section class="flex flex-col gap-3">
 			<div class="flex items-center justify-between gap-3">
 				<h2 class="text-base font-semibold text-ink">Local profiles</h2>
-				<Button size="sm" icon={Upload} loading={uploading} onclick={() => fileInput?.click()}>
-					Upload JSON
-				</Button>
+				<div class="flex items-center gap-2">
+					<Button size="sm" icon={Shapes} loading={autoApplying} onclick={() => (autoOpen = true)}>
+						Auto profile
+					</Button>
+					<Button size="sm" icon={Upload} loading={uploading} onclick={() => fileInput?.click()}>
+						Upload JSON
+					</Button>
+				</div>
 			</div>
 
 			{#if library == null}
@@ -1025,6 +1052,24 @@
 		<Button variant="primary" onclick={() => void confirmApplyLocal('rules')}>
 			Pre-assign from the rules
 		</Button>
+	{/snippet}
+</Modal>
+
+<Modal bind:open={autoOpen} title="Sort by shape automatically">
+	<div class="flex flex-col gap-3">
+		<p>
+			Every part shape gets its own bin, whatever its colour or mold version. The first piece of a shape
+			takes the next free bin that is wide enough for it; every later piece of that shape goes to the same
+			bin.
+		</p>
+		<p class="text-ink-muted">
+			When every bin is taken, pieces of new shapes go to the exit bin. All bin assignments are reset
+			now.
+		</p>
+	</div>
+	{#snippet footer()}
+		<Button variant="ghost" onclick={() => (autoOpen = false)}>Cancel</Button>
+		<Button variant="primary" onclick={() => void confirmAutoProfile()}>Use the auto profile</Button>
 	{/snippet}
 </Modal>
 
