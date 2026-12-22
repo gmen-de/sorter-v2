@@ -1,3 +1,4 @@
+import re
 import time
 from collections import Counter, deque
 from enum import Enum
@@ -131,6 +132,12 @@ _HEAD_ALONE_AFTER_S = 12.0
 # timed out with the piece never seen to fall.
 _CIRCLING_WINDOW_S = 30.0
 _ROLLING_WORDS = ("tire", "tyre", "wheel")
+# A part that only holds, covers or sits around a wheel does not roll: "Plate,
+# Modified 2 x 2 with Wheels Holder" (4600) lies where it falls, and a bulk of
+# them in one colour must not be taken for one piece coming back around.
+_NOT_ROLLING = re.compile(
+    r"\b(?:tire|tyre|wheel)s?\b[^,]*?\b(?:holder|arch|cover|fender|mudguard|bracket|housing|mount)\b"
+)
 PIECE_CIRCLING_INCIDENT_KIND = "piece_circling"
 
 # A piece committed as ejected but still seen at the exit did not fall: its id
@@ -1656,7 +1663,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             return
         now = time.monotonic()
         name = f"{obj.part_name or ''} {obj.part_category or ''}".lower()
-        rolls = any(word in name for word in _ROLLING_WORDS)
+        rolls = any(word in name for word in _ROLLING_WORDS) and _NOT_ROLLING.search(name) is None
         for at, part_id, color_id, uuid, timed_out in reversed(self._recent_ejects):
             if now - at > _CIRCLING_WINDOW_S:
                 return

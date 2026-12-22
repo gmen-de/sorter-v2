@@ -35,6 +35,13 @@ DOORS_STOP_WAIT_S = 2.0
 SAME_BIN_TOLERANCE_DEG = 1.5
 
 
+# A part is large when its material is at least this big (Hive's volume_mm3): a
+# 2 x 2 plate is 640, a 1 x 4 plate with a tow ball 680, a 1 x 1 x 3 brick 1250.
+LARGE_MATERIAL_MM3 = 1000.0
+# The same for a part Hive has only a box for; a box is mostly air.
+LARGE_BOX_AIR_MM3 = 4000.0
+
+
 def _incidentHandlingOff(kind: str) -> bool:
     try:
         from toml_config import incidentHandlingOff
@@ -525,15 +532,23 @@ class Positioning(BaseState):
 
     @staticmethod
     def _pieceSizeClass(piece) -> str:
-        """"large" or "small", the way the resort plan tells them apart: by the
-        bounding box volume from Hive's measurements, else a guess from the
-        stud count in the part's name. Unknown counts as small."""
-        from resort_profile import boxVolumeMm3, estimateBoxMm3, isLarge
+        """"large" or "small". A part is large when the material in it is:
+        Hive's own volume (mm3) at or above ``LARGE_MATERIAL_MM3``. A thin
+        part with a big box around it (a door, a plate with a clip) is small.
+        With no volume known the box around it stands in, at a bigger
+        threshold since a box is mostly air, and with no measurements at all
+        a guess from the stud count in the name. Unknown counts as small."""
+        from resort_profile import boxVolumeMm3, estimateBoxMm3
 
-        volume = boxVolumeMm3(getattr(piece, "piece_metadata", None))
-        if volume is None:
-            volume = estimateBoxMm3(getattr(piece, "part_name", None))
-        return "large" if isLarge(volume) else "small"
+        metadata = getattr(piece, "piece_metadata", None)
+        dims = metadata.get("dimensions") if isinstance(metadata, dict) else None
+        volume = dims.get("volume_mm3") if isinstance(dims, dict) else None
+        if isinstance(volume, (int, float)) and not isinstance(volume, bool) and volume > 0:
+            return "large" if volume >= LARGE_MATERIAL_MM3 else "small"
+        box = boxVolumeMm3(metadata)
+        if box is None:
+            box = estimateBoxMm3(getattr(piece, "part_name", None))
+        return "large" if box is not None and box >= LARGE_BOX_AIR_MM3 else "small"
 
     def _fitsLayerLimit(self, piece_max_mm: Optional[float], layer_index: int) -> bool:
         """False when the piece is measured and wider than the layer takes.

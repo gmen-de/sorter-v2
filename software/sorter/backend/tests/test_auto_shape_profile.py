@@ -126,14 +126,33 @@ def test_a_small_shape_takes_small_bins_first_and_large_ones_only_when_they_run_
     assert _by_class(p, "d", "small") is None
 
 
-def test_the_size_class_comes_from_hive_dimensions_then_the_name() -> None:
-    brick = SimpleNamespace(
-        piece_metadata={"dimensions": {"bbox_x_mm": 16, "bbox_y_mm": 16, "bbox_z_mm": 11.2}}, part_name=None
-    )
-    plate = SimpleNamespace(piece_metadata=None, part_name="Plate 1 x 4")
-    unknown = SimpleNamespace(piece_metadata=None, part_name="Something odd")
-    named_brick = SimpleNamespace(piece_metadata=None, part_name="Brick 2 x 4")
+def _piece(dims=None, name=None):
+    return SimpleNamespace(piece_metadata={"dimensions": dims} if dims is not None else None, part_name=name)
+
+
+def test_the_size_class_follows_the_material_not_the_box() -> None:
+    # 3821 Door 1 x 3 x 1: a big box around 100 mm3 of plastic.
+    door = _piece({"bbox_x_mm": 24, "bbox_y_mm": 11.2, "bbox_z_mm": 10, "volume_mm3": 100.2})
+    clip_plate = _piece({"bbox_x_mm": 16, "bbox_y_mm": 13.6, "bbox_z_mm": 9.6, "volume_mm3": 95.9})
+    brick = _piece({"bbox_x_mm": 8, "bbox_y_mm": 8, "bbox_z_mm": 28.8, "volume_mm3": 1250})
+    assert Positioning._pieceSizeClass(door) == "small"
+    assert Positioning._pieceSizeClass(clip_plate) == "small"
     assert Positioning._pieceSizeClass(brick) == "large"
-    assert Positioning._pieceSizeClass(plate) == "small"
-    assert Positioning._pieceSizeClass(unknown) == "small"
-    assert Positioning._pieceSizeClass(named_brick) == "large"
+
+
+def test_without_a_volume_the_box_then_the_name_decide_with_a_higher_bar() -> None:
+    assert Positioning._pieceSizeClass(_piece({"bbox_x_mm": 24, "bbox_y_mm": 11.2, "bbox_z_mm": 10})) == "small"
+    assert Positioning._pieceSizeClass(_piece({"bbox_x_mm": 32, "bbox_y_mm": 16, "bbox_z_mm": 11.2})) == "large"
+    assert Positioning._pieceSizeClass(_piece(name="Plate 1 x 4")) == "small"
+    assert Positioning._pieceSizeClass(_piece(name="Brick 2 x 4")) == "large"
+    assert Positioning._pieceSizeClass(_piece(name="Something odd")) == "small"
+    assert Positioning._pieceSizeClass(_piece()) == "small"
+
+
+def test_every_print_and_mold_suffix_is_taken_off() -> None:
+    from sorting_profile import shapeCategory
+
+    assert {shapeCategory(p) for p in ("3626", "3626b", "3626bpr0001", "3626px13", "3626bpx5")} == {"3626"}
+    assert {shapeCategory(p) for p in ("3794", "3794a", "3794b")} == {"3794"}
+    assert {shapeCategory(p) for p in ("973p40c03", "973pb3627c01")} == {"973"}
+    assert shapeCategory("3001") != shapeCategory("3002")

@@ -90,3 +90,24 @@ def test_a_tire_long_after_the_last_one_is_a_new_tire() -> None:
         ch._checkCircling(later)
     assert not later.known_object.dead
     report.assert_not_called()
+
+
+def test_a_plate_with_a_wheels_holder_does_not_roll() -> None:
+    ch = _channel()
+    name = "Plate, Modified 2 x 2 with Wheels Holder"
+    _eject(ch, _piece(1, "4600", name))
+    next_plate = _piece(2, "4600", name)
+    with patch.object(two_piece.incidents, "report", return_value=True) as report:
+        ch._checkCircling(next_plate)
+    assert not next_plate.known_object.dead
+    report.assert_not_called()
+
+
+def test_a_wheel_with_a_tire_still_rolls() -> None:
+    ch = _channel()
+    name = "Wheel 18mm D. x 14mm with Pin Hole and Tire"
+    _eject(ch, _piece(1, "55981c01", name))
+    again = _piece(2, "55981c01", name)
+    with patch.object(two_piece.incidents, "report", return_value=True):
+        ch._checkCircling(again)
+    assert again.known_object.dead
