@@ -22,15 +22,18 @@ from hive_profile_writer import HiveProfileError, createProfile, profileNames, w
 from resort_profile import (
     MIN_PIECES,
     binLabel,
+    boxMaxDimensionMm,
     boxVolumeMm3,
     buildHiveDocument,
     estimateBoxMm3,
+    estimateMaxDimensionMm,
     groupByShape,
     groupPlacements,
     isLarge,
     nextRunName,
     parseTimestamp,
     planPlacement,
+    smallBinLimitMm,
 )
 from sorting_profile import profileSummary
 from server.routers.bins import (
@@ -806,10 +809,33 @@ def _resort_since() -> tuple[float, dict[str, Any]]:
     return since, sync_state
 
 
-def _resort_shapes(since: float) -> tuple[list[dict[str, Any]], int, int]:
-    """The shapes in the exit bin since ``since``, most pieces first, each
-    with a ``preview_url`` when a piece of it had a picture; the exited pieces
-    that had a part number, and those that had none."""
+def _resort_window(since_override: Optional[str], until_override: Optional[str]) -> tuple[float, Optional[float], dict[str, Any]]:
+    """The exit bin window a resort plans from: by default since the running
+    profile was put in place (open-ended — everything exited so far). A
+    problem run (a jam that sent good pieces to the wrong bins) can pollute
+    that window for the NEXT resort; ``since_override``/``until_override``
+    (ISO 8601) replan from an earlier, clean window instead — typically a past
+    profile's own ``created_at``/``applied_at`` pair, found from its name in
+    the description a resort leaves on the profile it made (Hive)."""
+    if since_override is None:
+        since, sync_state = _resort_since()
+        return since, None, sync_state
+    since = parseTimestamp(since_override)
+    if since is None:
+        raise HTTPException(status_code=400, detail="since is not a valid time.")
+    until = parseTimestamp(until_override) if until_override else None
+    if until_override and until is None:
+        raise HTTPException(status_code=400, detail="until is not a valid time.")
+    if until is not None and until <= since:
+        raise HTTPException(status_code=400, detail="until must be after since.")
+    return since, until, get_sorting_profile_sync_state() or {}
+
+
+def _resort_shapes(since: float, until: Optional[float] = None) -> tuple[list[dict[str, Any]], int, int]:
+    """The shapes in the exit bin since ``since`` (and before ``until`` when
+    given), most pieces first, each with a ``preview_url`` when a piece of it
+    had a picture; the exited pieces that had a part number, and those that
+    had none."""
     import piece_records
 
     exit_cfg = get_exit_bin()
@@ -818,7 +844,7 @@ def _resort_shapes(since: float) -> tuple[list[dict[str, Any]], int, int]:
         if isinstance(exit_cfg, dict)
         else None
     )
-    counts = piece_records.exitedPartCountsSince(since, exit_key)
+    counts = piece_records.exitedPartCountsSince(since, exit_key, until)
     previews = counts.get("previews") or {}
     shapes = groupByShape(counts["parts"])
     for shape in shapes:
@@ -828,42 +854,56 @@ def _resort_shapes(since: float) -> tuple[list[dict[str, Any]], int, int]:
     return shapes, sum(shape["pieces"] for shape in shapes), counts["unidentified"]
 
 
-def _shape_box(shape: dict[str, Any]) -> tuple[Optional[float], str]:
-    """A shape's bounding box volume and where it is from: measured (Hive's
-    dimensions of its own part number, else of its most seen variant),
-    estimated (from the stud count in its name) or unknown."""
+def _shape_box(shape: dict[str, Any]) -> tuple[Optional[float], Optional[float], str]:
+    """A shape's bounding box volume and longest axis, and where they are
+    from: measured (Hive's dimensions of its own part number, else of its
+    most seen variant), estimated (from the stud count in its name) or
+    unknown."""
     import hive_metadata
 
     gc = shared_state.gc_ref
     candidates = [shape["part_id"]] + [v["part_id"] for v in shape["variants"] if v["part_id"] != shape["part_id"]][:2]
     for part in candidates:
         try:
-            volume = boxVolumeMm3(hive_metadata.getPieceMetadata(gc, part, None))
+            metadata = hive_metadata.getPieceMetadata(gc, part, None)
+            volume = boxVolumeMm3(metadata)
         except Exception:
-            volume = None
+            metadata, volume = None, None
         if volume is not None:
-            return volume, "measured"
+            return volume, boxMaxDimensionMm(metadata), "measured"
     estimate = estimateBoxMm3(shape.get("part_name"))
-    return estimate, ("estimated" if estimate is not None else "unknown")
+    max_dimension = estimateMaxDimensionMm(shape.get("part_name"))
+    return estimate, max_dimension, ("estimated" if estimate is not None else "unknown")
 
 
-def _size(shape: dict[str, Any], volume: Optional[float], source: str) -> None:
+def _size(
+    shape: dict[str, Any],
+    volume: Optional[float],
+    max_dimension: Optional[float],
+    source: str,
+    small_bin_limit: Optional[float],
+) -> None:
     shape["box_mm3"] = round(volume) if volume is not None else None
     shape["box_source"] = source
-    shape["large"] = isLarge(volume)
+    shape["max_dimension_mm"] = round(max_dimension, 1) if max_dimension is not None else None
+    shape["large"] = isLarge(volume, max_dimension, small_bin_limit)
     shape["volume"] = round(volume * shape["pieces"]) if volume is not None else 0
 
 
-def _measure(shapes: list[dict[str, Any]]) -> None:
-    """Set ``box_mm3``, ``box_source``, ``large`` and ``volume`` (the exit
-    bin's pieces of the shape together) on each shape. The shapes that could
-    bring the most volume are looked up in Hive; the others are sized by their
-    name."""
+def _measure(shapes: list[dict[str, Any]], small_bin_limit: Optional[float]) -> None:
+    """Set ``box_mm3``, ``box_source``, ``max_dimension_mm``, ``large`` and
+    ``volume`` (the exit bin's pieces of the shape together) on each shape.
+    ``large`` also follows from a shape's longest axis against
+    ``small_bin_limit`` (the tightest small-bin layer's max_dimension_mm): a
+    long, thin shape (a tile) can have a small volume yet still be too long
+    for a dense layer's bin. The shapes that could bring the most volume are
+    looked up in Hive; the others are sized by their name."""
     from concurrent.futures import ThreadPoolExecutor
 
     for shape in shapes:
         guess = estimateBoxMm3(shape.get("part_name"))
-        _size(shape, guess, "estimated" if guess is not None else "unknown")
+        guess_dimension = estimateMaxDimensionMm(shape.get("part_name"))
+        _size(shape, guess, guess_dimension, "estimated" if guess is not None else "unknown", small_bin_limit)
     worth = sorted(
         (shape for shape in shapes if shape["pieces"] >= MIN_PIECES),
         key=lambda shape: (-shape["volume"], -shape["pieces"]),
@@ -871,9 +911,9 @@ def _measure(shapes: list[dict[str, Any]]) -> None:
     with ThreadPoolExecutor(max_workers=8) as pool:
         for start in range(0, len(worth), _RESORT_LOOKUP_CHUNK):
             chunk = worth[start : start + _RESORT_LOOKUP_CHUNK]
-            for shape, (volume, source) in zip(chunk, pool.map(_shape_box, chunk)):
+            for shape, (volume, max_dimension, source) in zip(chunk, pool.map(_shape_box, chunk)):
                 if source == "measured":
-                    _size(shape, volume, source)
+                    _size(shape, volume, max_dimension, source, small_bin_limit)
 
 
 def _resort_target_state() -> tuple[bool, Optional[str]]:
@@ -886,18 +926,23 @@ def _resort_target_state() -> tuple[bool, Optional[str]]:
 
 
 @router.post("/api/sorting-profiles/resort/plan")
-def plan_resort_profile() -> dict[str, Any]:
+def plan_resort_profile(since_override: Optional[str] = None, until_override: Optional[str] = None) -> dict[str, Any]:
     """What a resort profile made now would hold: every shape in the exit bin
     since the running profile was put in place, with its picture, size and
     pieces, the most volume first; the bins to choose from; and the plan's own
     choice (``included`` and ``address``): large shapes in the large bins,
     small ones in the small bins, small ones also in large bins that stay
-    free. Nothing changes."""
-    since, sync_state = _resort_since()
-    shapes, pieces, unidentified = _resort_shapes(since)
-    _measure(shapes)
-    shapes.sort(key=lambda shape: (-shape["volume"], -shape["pieces"], shape["part_id"]))
+    free. Nothing changes.
+
+    ``since_override``/``until_override`` (ISO 8601) replan from an earlier
+    window instead (see ``_resort_window``) — a run whose live result turned
+    out unusable (a jam misrouted much of what it sorted) is replanned from
+    the exit bin content an earlier, clean run actually used."""
+    since, until, sync_state = _resort_window(since_override, until_override)
+    shapes, pieces, unidentified = _resort_shapes(since, until)
     slots = bin_slots()
+    _measure(shapes, smallBinLimitMm(slots))
+    shapes.sort(key=lambda shape: (-shape["volume"], -shape["pieces"], shape["part_id"]))
     placed, _ = planPlacement(shapes, slots, MIN_PIECES)
     where = {shape["part_id"]: shape for shape in placed}
     for shape in shapes:
@@ -919,6 +964,7 @@ def plan_resort_profile() -> dict[str, Any]:
     profile_name = sync_state.get("profile_name")
     return {
         "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat(),
+        "until": datetime.fromtimestamp(until, tz=timezone.utc).isoformat() if until is not None else None,
         "profile_name": profile_name,
         "new_profile_name": nextRunName(profile_name, set()),
         "exited_pieces": pieces + unidentified,
@@ -941,6 +987,15 @@ class ResortAssignment(BaseModel):
 
 class ResortCreatePayload(BaseModel):
     assignments: list[ResortAssignment]
+    # Replan from an earlier window instead of the running profile's own (see
+    # plan_resort_profile/_resort_window) — must match what /resort/plan was
+    # given, so the shapes it offered addresses for are the shapes found here.
+    since_override: Optional[str] = None
+    until_override: Optional[str] = None
+    # The description credits "the exit bin under <name>"; with an override
+    # window that is not necessarily the running profile, so a caller passes
+    # the actual source's name (e.g. "StudSphere Run #7") to credit instead.
+    source_profile_name_override: Optional[str] = None
 
 
 @router.post("/api/sorting-profiles/resort")
@@ -950,8 +1005,9 @@ def create_resort_profile(payload: ResortCreatePayload) -> dict[str, Any]:
     first."""
     if shared_state.gc_ref is None:
         raise HTTPException(status_code=500, detail="Global config not initialized.")
-    since, sync_state = _resort_since()
-    shapes, pieces, unidentified = _resort_shapes(since)
+    since, until, sync_state = _resort_window(payload.since_override, payload.until_override)
+    shapes, pieces, unidentified = _resort_shapes(since, until)
+    source_name = payload.source_profile_name_override or sync_state.get("profile_name")
     by_id = {shape["part_id"]: shape for shape in shapes}
     free = {tuple(slot["address"]) for slot in bin_slots()}
     placed: list[dict[str, Any]] = []
@@ -980,11 +1036,11 @@ def create_resort_profile(payload: ResortCreatePayload) -> dict[str, Any]:
             name=name,
             description=(
                 f"{len(placed)} part shapes in {len(groups)} bins, from the {pieces} pieces that were in the exit "
-                f"bin under {sync_state.get('profile_name') or 'the last profile'}. Colour and mold version do not matter."
+                f"bin under {source_name or 'the last profile'}. Colour and mold version do not matter."
             ),
         )
         created = createProfile(
-            target, document, f"Made on the machine from the exit bin of {sync_state.get('profile_name') or 'the last profile'}"
+            target, document, f"Made on the machine from the exit bin of {source_name or 'the last profile'}"
         )
     except HiveProfileError as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc

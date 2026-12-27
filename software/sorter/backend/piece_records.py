@@ -1219,13 +1219,14 @@ def getAggregates(gc: Any, *, days: int = 365) -> dict[str, Any]:
 
 
 def exitedPartCountsSince(
-    since: float, exit_bin: tuple[int, int, int] | None = None
+    since: float, exit_bin: tuple[int, int, int] | None = None, until: float | None = None
 ) -> dict[str, Any]:
-    """The pieces that went to the exit since ``since`` (epoch seconds),
-    counted per part number as classified: {"parts": [(part_id, part_name,
-    pieces), ...], "unidentified": n}, where unidentified are the exited
-    pieces with no part number at all, and "previews" is one picture address
-    per part number that has one.
+    """The pieces that went to the exit since ``since`` (epoch seconds), and
+    before ``until`` when given — the window a past resort was planned from,
+    once a later one has moved ``since`` on — counted per part number as
+    classified: {"parts": [(part_id, part_name, pieces), ...], "unidentified":
+    n}, where unidentified are the exited pieces with no part number at all,
+    and "previews" is one picture address per part number that has one.
 
     A piece exited when it has no bin of its own, or when its bin is the
     configured exit bin ``exit_bin`` = (layer, section, bin): a machine with an
@@ -1236,6 +1237,9 @@ def exitedPartCountsSince(
         "AND classification_status NOT IN ('pending', 'classifying')"
     )
     args: list[Any] = [float(since)]
+    if until is not None:
+        exited += " AND seen_at < ?"
+        args.append(float(until))
     if exit_bin is None:
         exited += " AND bin_x IS NULL"
     else:

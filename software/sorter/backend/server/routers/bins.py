@@ -337,12 +337,19 @@ def assignable_bins(*, not_in_inventory: bool) -> list[tuple[int, int, int]]:
 
 def bin_slots() -> list[dict[str, Any]]:
     """The bins a category may be given, each with how many bins its section
-    holds: the fewer, the larger each bin (a half section against a third).
-    Reading order (top layer first), never the exit bin."""
+    holds: the fewer, the larger each bin (a half section against a third),
+    and its layer's ``max_dimension_mm`` (None when the layer has no size
+    cap). Reading order (top layer first), never the exit bin."""
     layout = getBinLayout().layers
     slots = []
     for li, si, bi in sorted(assignable_bins(not_in_inventory=False)):
-        slots.append({"address": (li, si, bi), "per_section": len(layout[li].sections[si])})
+        slots.append(
+            {
+                "address": (li, si, bi),
+                "per_section": len(layout[li].sections[si]),
+                "max_dimension_mm": getattr(layout[li], "max_dimension_mm", None),
+            }
+        )
     return slots
 
 

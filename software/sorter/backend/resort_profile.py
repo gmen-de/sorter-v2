@@ -9,9 +9,12 @@ runtime routes every variant of it there on its own.
 
 The shapes are told apart by size: a large shape goes to a large bin (the
 bins of the sections that hold the fewest bins), a small one to a small bin.
-When there are fewer large shapes than large bins, the most frequent small
-shapes fill the rest. Within a size the shapes with the most pieces come
-first; those past the last bin go to the exit again for the next round.
+A shape also counts as large when it is too long for a small bin's layer,
+whatever its volume — a long, thin shape (a tile) can have a small volume yet
+still jam a dense layer's bin. When there are fewer large shapes than large
+bins, the most frequent small shapes fill the rest. Within a size the shapes
+with the most pieces come first; those past the last bin go to the exit again
+for the next round.
 """
 
 from __future__ import annotations
@@ -78,13 +81,26 @@ def boxVolumeMm3(metadata: Optional[dict[str, Any]]) -> Optional[float]:
     return float(sides[0] * sides[1] * sides[2])
 
 
+def boxMaxDimensionMm(metadata: Optional[dict[str, Any]]) -> Optional[float]:
+    """The longest single axis of a part's bounding box, in mm — what a bin's
+    funnel actually constrains (irl/bin_layout.py's per-layer
+    max_dimension_mm), unlike the box's volume: a long, thin part (a tile)
+    can have a small volume yet still be too long for a dense layer's bin."""
+    dims = metadata.get("dimensions") if isinstance(metadata, dict) else None
+    if not isinstance(dims, dict):
+        return None
+    sides = [dims.get(f"bbox_{axis}_mm") for axis in "xyz"]
+    numeric = [float(v) for v in sides if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+    return max(numeric) if numeric else None
+
+
 _STUDS = re.compile(r"(\d+)\s*x\s*(\d+)(?:\s*x\s*(\d+))?", re.IGNORECASE)
 
 
-def estimateBoxMm3(part_name: Optional[str]) -> Optional[float]:
-    """A guess of the bounding box volume from the stud count in a part's name
-    ("Plate 2 x 4"), for a part Hive has no measurements of. None when the name
-    has no stud count."""
+def _studBoxMm(part_name: Optional[str]) -> Optional[tuple[float, float, float]]:
+    """A guess of a part's bounding box (width, length, height, mm) from the
+    stud count in its name ("Plate 2 x 4"), for a part Hive has no
+    measurements of. None when the name has no stud count."""
     if not part_name:
         return None
     match = _STUDS.search(part_name)
@@ -102,13 +118,60 @@ def estimateBoxMm3(part_name: Optional[str]) -> Optional[float]:
         height = 11.2
     else:
         height = 8.0
-    return width * 8.0 * length * 8.0 * height
+    return width * 8.0, length * 8.0, height
 
 
-def isLarge(box_mm3: Optional[float]) -> bool:
+def estimateBoxMm3(part_name: Optional[str]) -> Optional[float]:
+    """A guess of the bounding box volume from the stud count in a part's name
+    ("Plate 2 x 4"), for a part Hive has no measurements of. None when the name
+    has no stud count."""
+    box = _studBoxMm(part_name)
+    return box[0] * box[1] * box[2] if box else None
+
+
+def estimateMaxDimensionMm(part_name: Optional[str]) -> Optional[float]:
+    """The longest of the guessed box's three sides (see boxMaxDimensionMm):
+    the measure a bin's funnel constrains, unlike the box's volume."""
+    box = _studBoxMm(part_name)
+    return max(box) if box else None
+
+
+def isLarge(
+    box_mm3: Optional[float],
+    max_dimension_mm: Optional[float] = None,
+    small_bin_limit_mm: Optional[float] = None,
+) -> bool:
     """Unknown sizes count as small: a small part in a big bin is only
-    wasteful, a big one in a small bin jams."""
+    wasteful, a big one in a small bin jams. A shape is also large —
+    whatever its volume — when its longest axis would not fit a small bin's
+    layer (``small_bin_limit_mm``, the tightest ``max_dimension_mm`` among
+    the small-bin layers): a long, thin shape (a tile) can have a small
+    volume yet still jam a dense layer's bin."""
+    if (
+        max_dimension_mm is not None
+        and small_bin_limit_mm is not None
+        and max_dimension_mm > small_bin_limit_mm
+    ):
+        return True
     return box_mm3 is not None and box_mm3 >= LARGE_BOX_MM3
+
+
+def smallBinLimitMm(slots: list[dict[str, Any]]) -> Optional[float]:
+    """The tightest ``max_dimension_mm`` among the small bins (the slots
+    whose section holds more bins than the sections with the fewest) — what
+    a shape's longest axis is checked against before it can be called small.
+    None when no small-bin layer carries a limit (nothing to check against)."""
+    if not slots:
+        return None
+    biggest = min(slot["per_section"] for slot in slots)
+    limits = [
+        slot.get("max_dimension_mm")
+        for slot in slots
+        if slot["per_section"] != biggest
+        and isinstance(slot.get("max_dimension_mm"), (int, float))
+        and not isinstance(slot.get("max_dimension_mm"), bool)
+    ]
+    return min(limits) if limits else None
 
 
 def binLabel(address: tuple[int, int, int]) -> str:
