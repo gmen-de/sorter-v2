@@ -1,0 +1,178 @@
+"""A named HOLD zone on C4 lets the platter queue a third piece: one being
+staged out of DROP parks in HOLD instead of jumping straight to PRECISE, so
+PRECISE/EXIT can still hold an earlier piece. These tests pin the pieces of
+``two_piece/flow.py`` that had to change (or had to be confirmed unchanged)
+for that: ``_stageGap`` targeting HOLD when configured, the queue logic
+already treating HOLD as "forward" with no code change, and the new zone's
+label.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import deque
+from types import SimpleNamespace
+
+from defs.known_object import ClassificationStatus, KnownObject
+from piece_cycles import CycleRecorder
+from piece_transport import ClassificationChannelTransport
+from runtime_stats import RuntimeStatsCollector
+from subsystems.classification_channel.two_piece import flow as two_piece
+from subsystems.classification_channel.two_piece.flow import (
+    TwoPieceClassificationChannel,
+    _Phase,
+    _TrackedPiece,
+)
+from subsystems.shared_variables import SharedVariables
+
+import logging
+
+_LOGGER = logging.getLogger("test_c4_hold_zone")
+
+
+class _Worker:
+    def __init__(self, obj: KnownObject | None) -> None:
+        self.ctx = SimpleNamespace(known_object=obj, classify_started_at=0.0)
+        self.emits = 0
+
+    def emitKnownObject(self) -> None:
+        self.emits += 1
+
+    def abandonInFlightObject(self, reason: str) -> None:
+        pass
+
+
+def _channel() -> tuple[TwoPieceClassificationChannel, list[float]]:
+    transport = ClassificationChannelTransport()
+    shared = SharedVariables()
+    shared.transport = transport
+    ch = TwoPieceClassificationChannel.__new__(TwoPieceClassificationChannel)
+    ch.transport = transport
+    ch.shared = shared
+    ch.logger = _LOGGER
+    ch.gc = SimpleNamespace(logger=_LOGGER, runtime_stats=RuntimeStatsCollector())
+    ch.ctx = SimpleNamespace(
+        config=SimpleNamespace(
+            discharge_center_tolerance_deg=2.0,
+            discharge_max_move_output_deg=150.0,
+            discharge_speed_usteps_per_s=1000,
+            precise_center_tolerance_deg=2.0,
+            precise_converge_speed_usteps_per_s=1000,
+            multi_feed_confirm_reads=3,
+        ),
+        reset=lambda: None,
+        known_object=None,
+    )
+    ch._pieces = {}
+    ch._lost, ch._last_step_at, ch._turned_at = [], None, 0.0
+    ch._rotation_started_at = 0.0
+    ch._pair_until, ch._pair_group = 0.0, None
+    ch._phase = _Phase.WAITING
+    ch._eject_target = None
+    ch._stage_target = None
+    ch._phase_started_at = time.monotonic()
+    ch.last_progress_at = time.monotonic()
+    ch._multi_drop_streak = 0
+    ch._multi_drop_last_ts = -1.0
+    ch._multi_drop_seq = 0
+    ch._recent_ejects = deque(maxlen=16)
+    ch._bucket_hold_cycles = 0
+    ch._cycles = CycleRecorder()
+    ch._was_ready = False
+    ch._ready_since = None
+    moves: list[float] = []
+    ch.startOutputMove = lambda deg, speed: moves.append(deg) or True
+    return ch, moves
+
+
+def _classified(part: str = "3001") -> KnownObject:
+    obj = KnownObject(part_id=part, color_id="1")
+    obj.classification_status = ClassificationStatus.classified
+    return obj
+
+
+def _piece(
+    ch,
+    track_id: int,
+    now: float,
+    *,
+    gap: float,
+    zone: int = two_piece._ZONE_PRECISE,
+    obj: KnownObject | None = None,
+    seen_ago: float = 0.0,
+    age: float = 5.0,
+) -> _TrackedPiece:
+    tp = _TrackedPiece(track_id, _Worker(obj), now - age)
+    tp.zone, tp.gap_to_exit, tp.last_seen = zone, gap, now - seen_ago
+    tp.history.append((now - seen_ago, gap))
+    tp.first_gap = gap
+    if obj is not None:
+        tp.capture_done = tp.result_applied = True
+    ch._pieces[track_id] = tp
+    return tp
+
+
+def test_the_hold_zone_has_its_own_label() -> None:
+    tp = _TrackedPiece(1, _Worker(None), 0.0)
+    tp.zone = two_piece._ZONE_HOLD
+    assert tp.where() == "in the holding buffer"
+
+
+def test_a_piece_in_hold_is_forward_of_the_drop_zone() -> None:
+    """The queue is zone-agnostic: ``_headPiece``/``_dropPiece`` already treat
+    a HOLD piece as having left the drop zone, with no code change needed."""
+    ch, _ = _channel()
+    now = time.monotonic()
+    in_hold = _piece(ch, 1, now, gap=200.0, zone=two_piece._ZONE_HOLD, obj=_classified())
+    in_drop = _piece(ch, 2, now, gap=230.0, zone=two_piece._ZONE_DROP)
+    assert ch._headPiece() is in_hold
+    assert ch._dropPiece() is in_drop
+
+
+def test_keep_on_limit_still_guards_a_piece_resting_in_hold() -> None:
+    """``_keepOnLimit`` excludes only the drop zone, so a piece parked in HOLD
+    already limits how far the platter may turn, same as one in PRECISE."""
+    ch, _ = _channel()
+    now = time.monotonic()
+    _piece(ch, 1, now, gap=40.0, zone=two_piece._ZONE_HOLD, obj=_classified())
+    limit = ch._keepOnLimit()
+    assert limit == 40.0 - two_piece._KEEP_ON_MIN_GAP_DEG
+
+
+def test_stage_gap_targets_the_hold_band_when_the_channel_has_one() -> None:
+    ch, _ = _channel()
+    now = time.monotonic()
+    staged = _piece(ch, 1, now, gap=200.0, zone=two_piece._ZONE_DROP)
+    ch._stage_target = staged
+    ch.gc.perception_service = SimpleNamespace(
+        channels=lambda: {4: SimpleNamespace(precise_sections=range(45), hold_sections=range(10))}
+    )
+    from perception.channel import SECTION_DEG
+
+    assert ch._stageGap() == 200.0 - 10 * SECTION_DEG
+
+
+def test_stage_gap_falls_back_to_precise_without_a_hold_band() -> None:
+    """Today's 2-piece machines (no ``hold_sections`` configured) keep aiming
+    staging at PRECISE, unchanged."""
+    ch, _ = _channel()
+    now = time.monotonic()
+    staged = _piece(ch, 1, now, gap=200.0, zone=two_piece._ZONE_DROP)
+    ch._stage_target = staged
+    ch.gc.perception_service = SimpleNamespace(
+        channels=lambda: {4: SimpleNamespace(precise_sections=range(45), hold_sections=frozenset())}
+    )
+    from perception.channel import SECTION_DEG
+
+    assert ch._stageGap() == 200.0 - 45 * SECTION_DEG
+
+
+def test_stage_gap_is_zero_without_any_band_configured() -> None:
+    ch, _ = _channel()
+    now = time.monotonic()
+    staged = _piece(ch, 1, now, gap=200.0, zone=two_piece._ZONE_DROP)
+    ch._stage_target = staged
+    ch.gc.perception_service = SimpleNamespace(
+        channels=lambda: {4: SimpleNamespace(precise_sections=frozenset(), hold_sections=frozenset())}
+    )
+    assert ch._stageGap() == 0.0

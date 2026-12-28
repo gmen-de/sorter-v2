@@ -110,6 +110,14 @@ class ChannelState:
     # the exact trigger for starting a C3 eject — the piece must actually be in
     # the precise (staging) band, not merely within some distance of the exit.
     exit_com_in_precise: bool = False
+    # Signed travel-direction distance (output degrees) from the LEADING piece's
+    # COM to the BEGINNING (entry edge) of the HOLD arc — see
+    # ``arcs.comForwardToHoldEntryDeg``. A piece staged out of DROP converges onto
+    # this instead of PRECISE, so the channel can queue a third piece. None when
+    # the channel has no hold arc configured (same semantics as the precise field).
+    exit_com_forward_to_hold_deg: float | None = None
+    # True when the LEADING piece's COM section lies in the HOLD zone.
+    exit_com_in_hold: bool = False
     # Every on-channel piece this frame, ordered leading-first (ascending
     # com_forward_to_exit_deg). Empty when there is no on-channel piece or the
     # channel has no exit arc. The single-leading ``exit_com_*`` fields above are

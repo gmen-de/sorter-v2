@@ -19,6 +19,7 @@ export type Ring = number[];
 
 export type FeedZones = {
 	drop: Ring[];
+	hold: Ring[];
 	exit: Ring[];
 	precise: Ring[];
 	outline: Ring[];

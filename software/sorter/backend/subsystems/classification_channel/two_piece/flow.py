@@ -34,13 +34,15 @@ LOG_TAG = "[C4-2PIECE]"
 # perception.arcs._region_lookup / PieceObservation.zone_code values. The
 # classification channel is a rotating platter viewed from above; pieces travel
 # FORWARD (one way, never reversed) through these zones in this order:
-#   DROP  -> PRECISE (the holding region) -> EXIT (the fall-off)
-# Anything that has LEFT the drop zone (PRECISE, EXIT, or the unnamed gap NONE
-# between them) is "forward" and part of the processing queue.
+#   DROP -> HOLD (a parking band, only on channels with one configured) ->
+#   PRECISE (the holding region) -> EXIT (the fall-off)
+# Anything that has LEFT the drop zone (HOLD, PRECISE, EXIT, or the unnamed gap
+# NONE between them) is "forward" and part of the processing queue.
 _ZONE_NONE = 0
 _ZONE_DROP = 1
 _ZONE_EXIT = 2
 _ZONE_PRECISE = 3
+_ZONE_HOLD = 4
 
 
 def _boxArea(po) -> float:
@@ -343,6 +345,7 @@ class _TrackedPiece:
             _ZONE_DROP: "in the drop zone",
             _ZONE_EXIT: "at the exit",
             _ZONE_PRECISE: "waiting in the holding area",
+            _ZONE_HOLD: "in the holding buffer",
         }.get(self.zone, "on its way from the drop zone to the holding area")
 
 
@@ -1516,18 +1519,23 @@ class TwoPieceClassificationChannel(Rev01BaseState):
 
     def _stageGap(self) -> float:
         """How far the piece being staged is from the start of the holding band
-        (the precise zone); 0 when unknown."""
+        it should aim for: the hold zone when the channel has one configured
+        (a piece coming out of drop parks there, not at precise, so a third
+        piece can queue), else the precise zone, as before. 0 when unknown."""
         target = self._stage_target
         if target is None or target.gap_to_exit is None:
             return 0.0
         perception_service = getattr(self.gc, "perception_service", None)
         channels = perception_service.channels() if perception_service is not None else {}
         channel = channels.get(4)
-        if channel is None or not channel.precise_sections:
+        if channel is None:
             return 0.0
         from perception.channel import SECTION_DEG
 
-        return max(0.0, float(target.gap_to_exit) - len(channel.precise_sections) * SECTION_DEG)
+        band_sections = getattr(channel, "hold_sections", None) or channel.precise_sections
+        if not band_sections:
+            return 0.0
+        return max(0.0, float(target.gap_to_exit) - len(band_sections) * SECTION_DEG)
 
     def _staging(self, state, stopped: bool, now: float) -> None:
         # Advance the platter until the DROP ZONE IS CLEAR — i.e. the new piece and
@@ -1779,7 +1787,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         tp.trace[f"{name}_at"] = time.time()
         tp.trace[f"{name}_gap_deg"] = None if gap is None else round(float(gap), 1)
         tp.trace[f"{name}_zone"] = {
-            _ZONE_DROP: "drop", _ZONE_EXIT: "exit", _ZONE_PRECISE: "precise",
+            _ZONE_DROP: "drop", _ZONE_EXIT: "exit", _ZONE_PRECISE: "precise", _ZONE_HOLD: "hold",
         }.get(tp.zone, "between")
         tp.trace[f"{name}_platter_turning"] = getattr(self, "_phase", _Phase.WAITING) != _Phase.WAITING
 

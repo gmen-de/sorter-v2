@@ -54,11 +54,12 @@
 	// Categorical colors drawn over the photo, the live feed's hues.
 	const COLOR: Record<ZoneName, string> = {
 		drop: 'rgb(0 128 255)',
+		hold: 'rgb(0 200 200)',
 		exit: 'rgb(255 64 0)',
 		precise: 'rgb(255 0 255)'
 	};
 	const OUTLINE = 'rgb(0 255 255)';
-	const ZONES: ZoneName[] = ['drop', 'precise', 'exit'];
+	const ZONES: ZoneName[] = ['drop', 'hold', 'precise', 'exit'];
 
 	let svg = $state<SVGSVGElement | null>(null);
 	let renderedWidth = $state(1);
@@ -177,7 +178,8 @@
 		ZONES.flatMap((name) => {
 			const span = zoneSpan(zones, name);
 			if (!span) return [];
-			const which = name === 'precise' ? (['start'] as const) : (['start', 'end'] as const);
+			const which =
+				name === 'precise' ? (['start'] as const) : name === 'hold' ? (['end'] as const) : (['start', 'end'] as const);
 			return which.map((edge) => {
 				const angle = edge === 'start' ? span.start : span.end;
 				const outer = name === 'exit' ? zones.exit_radius : zones.outer_radius;

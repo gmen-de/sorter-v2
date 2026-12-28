@@ -66,6 +66,12 @@
 		{ part: 'ring', name: 'Ring', help: 'The band pieces ride, at the rim.' },
 		{ part: 'drop', name: 'Drop', help: 'Where pieces land from the channel before.', color: 'rgb(0 128 255)' },
 		{
+			part: 'hold',
+			name: 'Hold',
+			help: 'A parking band just after drop, for a piece staged out while an earlier one still sits in precise.',
+			color: 'rgb(0 200 200)'
+		},
+		{
 			part: 'precise',
 			name: 'Precise',
 			help: 'The sliver before the exit, where pieces are let off one at a time.',

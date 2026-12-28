@@ -89,15 +89,15 @@
 						they drive the machine. Orange boxes are raw model detections the filter rejected. Cyan is the
 						channel polygon mask, the white rectangle is the crop the model actually saw, and the magenta dot
 						is the rotation center. Runtime zones are overlaid from the active channel zones: blue is drop,
-						red is exit only, and magenta fill is precise. The panel also shows the live slot state those
-						pipelines are consuming.
+						red is exit only, yellow is hold (when configured), and magenta fill is precise. The panel also
+						shows the live slot state those pipelines are consuming.
 					</p>
 				{:else}
 					<p class="max-w-4xl text-sm text-ink-muted">
 						The same model run on the whole frame, with no polygon crop, as a second inference per cycle. Use
 						it to tell "the crop is excluding pieces" from "the model isn't detecting them". Green boxes are
 						full-frame detections whose center lands in the channel mask; orange boxes are outside it. The
-						same runtime drop, exit and precise zones are drawn here, so the full-frame comparison still
+						same runtime drop, exit, hold and precise zones are drawn here, so the full-frame comparison still
 						lines up with the real machine logic.
 					</p>
 				{/if}

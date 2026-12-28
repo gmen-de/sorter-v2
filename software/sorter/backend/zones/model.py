@@ -4,7 +4,7 @@ Pieces travel the ring forward, which is increasing image angle (clockwise on
 screen, y pointing down). A ``Span`` is an arc in that order: a piece meets its
 ``start`` first. Angles are image angles in degrees around the ring's center.
 
-Every channel has the same three zones:
+Every channel has the same zones:
 
 - ``drop``: where pieces from the channel before land.
 - ``exit``: where they leave, through the opening in the wall. Past
@@ -12,6 +12,11 @@ Every channel has the same three zones:
   channel itself, end there over the exit's angles.
 - ``precise``: a sliver just before the exit, ``precise_width`` degrees wide,
   where pieces are metered out one at a time.
+- ``hold``: a sliver just after the drop zone, ``hold_width`` degrees wide
+  (0 = none), a parking spot for a piece staged out of ``drop`` while an
+  earlier one still occupies ``precise`` — lets a channel queue a third
+  piece instead of making the feeder wait for the full classify-and-eject
+  cycle.
 
 The channel is the ring from the drop's start forward to the exit's end; the
 stretch from the exit's end back round to the drop's start is where nothing
@@ -25,8 +30,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping
 
 CHANNELS: tuple[int, ...] = (2, 3, 4)
-ZONE_NAMES: tuple[str, ...] = ("drop", "precise", "exit")
-PARTS: tuple[str, ...] = ("ring", "drop", "precise", "exit")
+ZONE_NAMES: tuple[str, ...] = ("drop", "hold", "precise", "exit")
+PARTS: tuple[str, ...] = ("ring", "drop", "hold", "precise", "exit")
 SOURCES: tuple[str, ...] = ("default", "drawn", "found", "learned")
 
 CAMERA_ROLE: dict[int, str] = {2: "c_channel_2", 3: "c_channel_3", 4: "carousel"}
@@ -142,6 +147,7 @@ class ChannelZones:
     drop: Span
     exit: Span
     precise_width: float = 0.0
+    hold_width: float = 0.0
     reference_angle: float = 0.0
     locked: frozenset[str] = frozenset()
     source: Mapping[str, str] = field(default_factory=dict)
@@ -150,6 +156,7 @@ class ChannelZones:
     def __post_init__(self) -> None:
         object.__setattr__(self, "frame", (int(self.frame[0]), int(self.frame[1])))
         object.__setattr__(self, "precise_width", max(0.0, min(float(self.precise_width), 120.0)))
+        object.__setattr__(self, "hold_width", max(0.0, min(float(self.hold_width), 120.0)))
         object.__setattr__(self, "reference_angle", normalizeAngle(self.reference_angle))
         object.__setattr__(self, "locked", frozenset(p for p in self.locked if p in PARTS))
         object.__setattr__(
@@ -165,12 +172,18 @@ class ChannelZones:
         return Span(self.exit.start - self.precise_width, self.exit.start)
 
     @property
+    def hold(self) -> Span | None:
+        if self.hold_width <= 0:
+            return None
+        return Span(self.drop.end, self.drop.end + self.hold_width)
+
+    @property
     def travel(self) -> Span:
         """The arc pieces ride: from the drop's start to the exit's end."""
         return Span(self.drop.start, self.exit.end)
 
     def zone(self, name: str) -> Span | None:
-        return {"drop": self.drop, "exit": self.exit, "precise": self.precise}[name]
+        return {"drop": self.drop, "exit": self.exit, "precise": self.precise, "hold": self.hold}[name]
 
     def scaledTo(self, frame: tuple[int, int]) -> "ChannelZones":
         w, h = int(frame[0]), int(frame[1])
@@ -209,6 +222,8 @@ class ChannelZones:
             values["exit"] = other.exit
         if "precise" in take:
             values["precise_width"] = other.precise_width
+        if "hold" in take:
+            values["hold_width"] = other.hold_width
         sources = dict(self.source)
         for part in take:
             sources[part] = source
@@ -342,6 +357,7 @@ def toDict(zones: ChannelZones) -> dict[str, Any]:
         "drop": {"start": round(zones.drop.start, 3), "end": round(zones.drop.end, 3)},
         "exit": {"start": round(zones.exit.start, 3), "end": round(zones.exit.end, 3)},
         "precise_width": round(zones.precise_width, 3),
+        "hold_width": round(zones.hold_width, 3),
         "reference_angle": round(zones.reference_angle, 3),
         "locked": sorted(zones.locked),
         "source": dict(zones.source),
@@ -381,6 +397,7 @@ def fromDict(raw: Mapping[str, Any], channel: int | None = None) -> ChannelZones
         drop=spans["drop"],
         exit=spans["exit"],
         precise_width=_num(raw.get("precise_width")) or 0.0,
+        hold_width=_num(raw.get("hold_width")) or 0.0,
         reference_angle=_num(raw.get("reference_angle")) or 0.0,
         locked=frozenset(str(p) for p in (raw.get("locked") or ()) if isinstance(p, str)),
         source={str(k): str(v) for k, v in dict(raw.get("source") or {}).items()},

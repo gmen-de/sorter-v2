@@ -85,6 +85,23 @@ def test_the_precise_sliver_ends_where_the_exit_starts() -> None:
     assert _zones(precise_width=0.0).precise is None
 
 
+def test_the_hold_band_starts_where_the_drop_ends() -> None:
+    hold = _zones(hold_width=8.0).hold
+    assert hold is not None
+    assert (hold.start, hold.end) == pytest.approx((20.0, 28.0))
+    assert _zones().hold is None  # 0 by default
+    assert _zones(hold_width=0.0).hold is None
+
+
+def test_hold_width_round_trips_and_clamps() -> None:
+    zones = _zones(hold_width=8.0)
+    assert toDict(zones)["hold_width"] == pytest.approx(8.0)
+    again = fromDict(toDict(zones))
+    assert again is not None and again.hold_width == pytest.approx(8.0)
+    assert _zones(hold_width=-5.0).hold_width == 0.0
+    assert _zones(hold_width=999.0).hold_width == 120.0
+
+
 def test_sections_start_inclusive_and_end_exclusive() -> None:
     assert sectionsFor(Span(10.5, 20.3), 0.0) == frozenset(range(10, 20))
     assert sectionsFor(Span(355.0, 5.0), 0.0) == frozenset(range(355, 360)) | frozenset(range(0, 5))
@@ -222,6 +239,15 @@ def test_perception_takes_the_zones_at_the_live_frames_size() -> None:
     assert channel.precise_sections == frozenset(range(164, 170))
     assert channel.exit_sections == frozenset(range(164, 210))
     assert channelDefFor(_zones(precise_width=0.0), (400, 400)).precise_sections == frozenset()
+
+
+def test_perception_also_takes_the_hold_band() -> None:
+    zones = _zones(hold_width=8.0)
+    channel = channelDefFor(zones, (800, 800))
+    assert channel.hold_sections == frozenset(range(20, 28))
+    # Not unioned into exit_sections: the hold band is nowhere near the exit.
+    assert channel.exit_sections == frozenset(range(164, 210))
+    assert channelDefFor(_zones(), (400, 400)).hold_sections == frozenset()
 
 
 def test_the_exit_margin_lies_past_the_rim_not_in_the_hole() -> None:
