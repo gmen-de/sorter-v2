@@ -1566,7 +1566,17 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         pieces = getattr(state, "pieces", ())
         if entry_gap is None or not pieces:
             return 0.0
-        to_entry = float(entry_gap) - float(pieces[0].com_forward_to_exit_deg)
+        entry_gap = float(entry_gap)
+        tol = self.ctx.config.precise_center_tolerance_deg
+        lead_to_exit = getattr(state, "exit_com_forward_deg", None)
+        # The leading piece's own entry-gap reading wraps to (-180, 180]
+        # (comForwardToHoldEntryDeg/comForwardToPreciseEntryDeg): a piece that
+        # lands far up the drop zone reads as a small/negative gap when it is
+        # really a near-full turn short. Un-wrap using its own raw
+        # forward-to-exit reading before carrying the offset over.
+        if entry_gap <= tol and lead_to_exit is not None and lead_to_exit > 180.0:
+            entry_gap += 360.0
+        to_entry = entry_gap - float(pieces[0].com_forward_to_exit_deg)
         return max(0.0, float(target.gap_to_exit) + to_entry)
 
     def _staging(self, state, stopped: bool, now: float) -> None:
@@ -1597,23 +1607,18 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             self._stage_target = None
             self._enterPhase(_Phase.WAITING)
             return
-        # Size the nudge by the leading piece's gap to the precise entry so the head
-        # converges onto the holding band; once the leading piece is already at/past
-        # precise (gap <= tol) but the drop zone still isn't clear, fall back to a
-        # fixed step to keep pushing the clump out.
-        gap = state.exit_com_forward_to_precise_deg
+        # Size the nudge by the piece being staged's own gap to the band it
+        # should park in — HOLD's entry when the channel has one configured,
+        # else PRECISE's, the same target _ejecting's combined move uses
+        # (_stageGap) — so it converges there instead of wherever the quick
+        # drop-clear stop below happens to leave it. Once within tolerance (or
+        # the gap can't be read), fall back to a fixed step to keep pushing
+        # the clump out.
+        gap = self._stageGap(state)
         move = _STAGE_STEP_DEG
         tol = self.ctx.config.precise_center_tolerance_deg
-        if gap is not None:
-            lead_to_exit = state.exit_com_forward_deg
-            # comForwardToPreciseEntryDeg wraps to (-180, 180]; a piece that lands
-            # far up the drop zone reads as a small/negative gap when it is really a
-            # near-full turn short. Un-wrap when the leading gap-to-exit shows it is
-            # clearly upstream.
-            if gap <= tol and lead_to_exit is not None and lead_to_exit > 180.0:
-                gap += 360.0
-            if gap > tol:
-                move = min(self.ctx.config.discharge_max_move_output_deg, gap)
+        if gap > tol:
+            move = min(self.ctx.config.discharge_max_move_output_deg, gap)
         # Clearing the drop zone must not push the piece waiting for the chute
         # off the exit before its bin is aimed. When there is no room left, the
         # cycle goes on from WAITING: that piece is aimed and ejected, and the

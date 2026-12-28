@@ -268,3 +268,39 @@ def test_ejecting_centres_on_the_exit_once_the_target_reads_precise_or_exit() ->
         ch._ejecting(state, True, now)
 
         assert moves == [two_piece.C4_TRAVEL_SIGN * 12.0], f"zone={zone}"
+
+
+# --- staging alone must also target hold, not precise --------------------
+#
+# Before this fix, staging a piece out of drop with no head to eject aimed
+# its own convergence move at PRECISE (state.exit_com_forward_to_precise_deg)
+# and stopped on a 0.12s "drop clear" timer regardless of where that left the
+# piece — HOLD was never a deliberate target there, only an accidental
+# byproduct. A piece staged alone now converges on HOLD's entry the same way
+# the combined eject+stage move does (_stageGap), so "park in hold" is a
+# real goal in both paths, not only when a head happens to be ready too.
+
+
+def test_staging_alone_targets_the_hold_bands_entry_when_the_channel_has_one() -> None:
+    ch, moves = _channel()
+    now = time.monotonic()
+    speeds: list[int] = []
+    ch.startOutputMove = lambda deg, speed: (moves.append(deg), speeds.append(speed), True)[-1]
+    staged = _piece(ch, 1, now, gap=250.0, zone=two_piece._ZONE_NONE, obj=_classified())
+    ch._stage_target = staged
+    ch._phase, ch._phase_started_at = _Phase.STAGING, now
+    ch.gc.perception_service = SimpleNamespace(
+        channels=lambda: {4: SimpleNamespace(precise_sections=range(45), hold_sections=range(10))}
+    )
+    state = SimpleNamespace(
+        in_drop=True,  # drop not clear yet: keep converging instead of stopping
+        exit_com_forward_to_hold_deg=20.0,
+        exit_com_forward_to_precise_deg=120.0,  # must NOT be used: a hold band is configured
+        exit_com_forward_deg=220.0,
+        pieces=(SimpleNamespace(com_forward_to_exit_deg=220.0),),
+    )
+
+    ch._staging(state, True, now)
+
+    assert moves == [two_piece.C4_TRAVEL_SIGN * 50.0]
+    assert speeds == [ch.ctx.config.precise_converge_speed_usteps_per_s]
