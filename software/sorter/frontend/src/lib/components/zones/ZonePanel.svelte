@@ -21,6 +21,7 @@
 		setRadius,
 		spanWidth,
 		widen,
+		widenGap,
 		zoneSpan,
 		type ChannelZones,
 		type Part,
@@ -68,7 +69,7 @@
 		{
 			part: 'hold',
 			name: 'Hold',
-			help: 'A parking band just after drop, for a piece staged out while an earlier one still sits in precise.',
+			help: 'A parking band after a gap past drop, for a piece staged out while an earlier one still sits in precise.',
 			color: 'rgb(0 200 200)'
 		},
 		{
@@ -93,7 +94,9 @@
 		if (!zones) return '';
 		if (part === 'ring') return `${Math.round(zones.exit_radius)} px`;
 		const span = zoneSpan(zones, part as ZoneName);
-		return span ? `${Math.round(spanWidth(span))}°` : 'None';
+		const width = span ? `${Math.round(spanWidth(span))}°` : 'None';
+		if (part === 'hold' && zones.hold_gap > 0) return `${width}, ${Math.round(zones.hold_gap)}° gap`;
+		return width;
 	}
 
 	function nudge(part: Part, side: 'left' | 'right') {
@@ -108,6 +111,11 @@
 		} else {
 			onchange(widen(zones, part as ZoneName, by));
 		}
+	}
+
+	function nudgeGap(side: 'left' | 'right') {
+		if (!zones) return;
+		onchange(widenGap(zones, side === 'right' ? step : -step));
 	}
 </script>
 
@@ -155,6 +163,20 @@
 					<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 					<div class="flex shrink-0 items-center gap-3" onclick={(e) => e.stopPropagation()}>
 						{#if editing}
+							{#if row.part === 'hold'}
+								<NudgeControl
+									bind:value={step}
+									presets={[1, 5]}
+									unit="°"
+									max={90}
+									label="Gap between drop and the hold band"
+									leftLabel="Make the gap before the hold smaller"
+									rightLabel="Make the gap before the hold bigger"
+									amountLabel="Each press changes it by"
+									disabled={isLocked(zones, row.part)}
+									onnudge={nudgeGap}
+								/>
+							{/if}
 							<NudgeControl
 								bind:value={step}
 								presets={[1, 5]}

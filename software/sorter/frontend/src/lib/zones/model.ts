@@ -25,6 +25,7 @@ export type ChannelZones = {
 	exit: Span;
 	precise_width: number;
 	hold_width: number;
+	hold_gap: number;
 	reference_angle: number;
 	locked: Part[];
 	source: Partial<Record<Part, Source>>;
@@ -65,10 +66,11 @@ export function precise(zones: ChannelZones): Span | null {
 }
 
 // A parking band just after drop, `hold_width` degrees wide, for a piece
-// staged out of drop while an earlier one still occupies precise.
+// staged out of drop while an earlier one still occupies precise. Starts
+// `hold_gap` degrees past drop's end, so it does not sit flush against drop.
 export function hold(zones: ChannelZones): Span | null {
 	if (zones.hold_width <= 0) return null;
-	const start = normalizeAngle(zones.drop.end);
+	const start = normalizeAngle(zones.drop.end + zones.hold_gap);
 	return { start, end: normalizeAngle(start + zones.hold_width) };
 }
 
@@ -180,8 +182,9 @@ export function moveEdge(zones: ChannelZones, name: ZoneName, edge: 'start' | 'e
 		return drawn({ ...zones, precise_width: Math.min(120, width > 240 ? 0 : width) }, 'precise');
 	}
 	if (name === 'hold') {
-		// The band starts at drop's end: only its end moves, and so its width.
-		const width = forwardDeg(zones.drop.end, normalizeAngle(angle));
+		// The band starts hold_gap past drop's end: only its end moves, and so its width.
+		const start = normalizeAngle(zones.drop.end + zones.hold_gap);
+		const width = forwardDeg(start, normalizeAngle(angle));
 		return drawn({ ...zones, hold_width: Math.min(120, width > 240 ? 0 : width) }, 'hold');
 	}
 	const span = zones[name];
@@ -206,6 +209,11 @@ export function widen(zones: ChannelZones, name: ZoneName, byDeg: number): Chann
 	const width = Math.max(MIN_SPAN_DEG, spanWidth(span) + byDeg);
 	const middle = spanMiddle(span);
 	return withSpan(zones, name, { start: middle - width / 2, end: middle + width / 2 });
+}
+
+// The gap between drop's end and the hold band's start.
+export function widenGap(zones: ChannelZones, byDeg: number): ChannelZones {
+	return drawn({ ...zones, hold_gap: Math.max(0, Math.min(90, zones.hold_gap + byDeg)) }, 'hold');
 }
 
 export function setRadius(

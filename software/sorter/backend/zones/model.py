@@ -16,7 +16,8 @@ Every channel has the same zones:
   (0 = none), a parking spot for a piece staged out of ``drop`` while an
   earlier one still occupies ``precise`` — lets a channel queue a third
   piece instead of making the feeder wait for the full classify-and-eject
-  cycle.
+  cycle. It starts ``hold_gap`` degrees past ``drop.end``, so it does not
+  sit flush against the drop zone.
 
 The channel is the ring from the drop's start forward to the exit's end; the
 stretch from the exit's end back round to the drop's start is where nothing
@@ -148,6 +149,7 @@ class ChannelZones:
     exit: Span
     precise_width: float = 0.0
     hold_width: float = 0.0
+    hold_gap: float = 0.0
     reference_angle: float = 0.0
     locked: frozenset[str] = frozenset()
     source: Mapping[str, str] = field(default_factory=dict)
@@ -157,6 +159,7 @@ class ChannelZones:
         object.__setattr__(self, "frame", (int(self.frame[0]), int(self.frame[1])))
         object.__setattr__(self, "precise_width", max(0.0, min(float(self.precise_width), 120.0)))
         object.__setattr__(self, "hold_width", max(0.0, min(float(self.hold_width), 120.0)))
+        object.__setattr__(self, "hold_gap", max(0.0, min(float(self.hold_gap), 90.0)))
         object.__setattr__(self, "reference_angle", normalizeAngle(self.reference_angle))
         object.__setattr__(self, "locked", frozenset(p for p in self.locked if p in PARTS))
         object.__setattr__(
@@ -175,7 +178,8 @@ class ChannelZones:
     def hold(self) -> Span | None:
         if self.hold_width <= 0:
             return None
-        return Span(self.drop.end, self.drop.end + self.hold_width)
+        start = self.drop.end + self.hold_gap
+        return Span(start, start + self.hold_width)
 
     @property
     def travel(self) -> Span:
@@ -224,6 +228,7 @@ class ChannelZones:
             values["precise_width"] = other.precise_width
         if "hold" in take:
             values["hold_width"] = other.hold_width
+            values["hold_gap"] = other.hold_gap
         sources = dict(self.source)
         for part in take:
             sources[part] = source
@@ -358,6 +363,7 @@ def toDict(zones: ChannelZones) -> dict[str, Any]:
         "exit": {"start": round(zones.exit.start, 3), "end": round(zones.exit.end, 3)},
         "precise_width": round(zones.precise_width, 3),
         "hold_width": round(zones.hold_width, 3),
+        "hold_gap": round(zones.hold_gap, 3),
         "reference_angle": round(zones.reference_angle, 3),
         "locked": sorted(zones.locked),
         "source": dict(zones.source),
@@ -398,6 +404,7 @@ def fromDict(raw: Mapping[str, Any], channel: int | None = None) -> ChannelZones
         exit=spans["exit"],
         precise_width=_num(raw.get("precise_width")) or 0.0,
         hold_width=_num(raw.get("hold_width")) or 0.0,
+        hold_gap=_num(raw.get("hold_gap")) or 0.0,
         reference_angle=_num(raw.get("reference_angle")) or 0.0,
         locked=frozenset(str(p) for p in (raw.get("locked") or ()) if isinstance(p, str)),
         source={str(k): str(v) for k, v in dict(raw.get("source") or {}).items()},

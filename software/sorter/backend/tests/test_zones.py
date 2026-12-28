@@ -102,6 +102,23 @@ def test_hold_width_round_trips_and_clamps() -> None:
     assert _zones(hold_width=999.0).hold_width == 120.0
 
 
+def test_the_hold_band_leaves_a_gap_after_drop() -> None:
+    hold = _zones(hold_width=8.0, hold_gap=5.0).hold
+    assert hold is not None
+    assert (hold.start, hold.end) == pytest.approx((25.0, 33.0))
+    # The gap alone, with no width, still means no hold band.
+    assert _zones(hold_width=0.0, hold_gap=5.0).hold is None
+
+
+def test_hold_gap_round_trips_and_clamps() -> None:
+    zones = _zones(hold_width=8.0, hold_gap=5.0)
+    assert toDict(zones)["hold_gap"] == pytest.approx(5.0)
+    again = fromDict(toDict(zones))
+    assert again is not None and again.hold_gap == pytest.approx(5.0)
+    assert _zones(hold_gap=-5.0).hold_gap == 0.0
+    assert _zones(hold_gap=999.0).hold_gap == 90.0
+
+
 def test_sections_start_inclusive_and_end_exclusive() -> None:
     assert sectionsFor(Span(10.5, 20.3), 0.0) == frozenset(range(10, 20))
     assert sectionsFor(Span(355.0, 5.0), 0.0) == frozenset(range(355, 360)) | frozenset(range(0, 5))
@@ -248,6 +265,12 @@ def test_perception_also_takes_the_hold_band() -> None:
     # Not unioned into exit_sections: the hold band is nowhere near the exit.
     assert channel.exit_sections == frozenset(range(164, 210))
     assert channelDefFor(_zones(), (400, 400)).hold_sections == frozenset()
+
+
+def test_the_hold_band_sections_shift_by_the_gap() -> None:
+    zones = _zones(hold_width=8.0, hold_gap=5.0)
+    channel = channelDefFor(zones, (800, 800))
+    assert channel.hold_sections == frozenset(range(25, 33))
 
 
 def test_the_exit_margin_lies_past_the_rim_not_in_the_hole() -> None:
