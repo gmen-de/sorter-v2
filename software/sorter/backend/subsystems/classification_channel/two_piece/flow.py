@@ -1511,7 +1511,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 # to bring the piece being staged to the holding band, so the
                 # staging that follows has nothing left to do — short of bringing
                 # a piece waiting behind the head up to the exit.
-                move = max(gap, self._stageGap())
+                move = max(gap, self._stageGap(state))
                 move = min(self.ctx.config.discharge_max_move_output_deg, move)
                 limit = self._keepOnLimit(exclude=target)
                 if limit is not None:
@@ -1536,11 +1536,21 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             limit = room if limit is None else min(limit, room)
         return limit
 
-    def _stageGap(self) -> float:
+    def _stageGap(self, state) -> float:
         """How far the piece being staged is from the start of the holding band
         it should aim for: the hold zone when the channel has one configured
         (a piece coming out of drop parks there, not at precise, so a third
-        piece can queue), else the precise zone, as before. 0 when unknown."""
+        piece can queue), else the precise zone, as before. 0 when unknown.
+
+        The band's entry is not simply ``gap_to_exit`` minus the band's own
+        width: that was only ever true for PRECISE, which is pinned right
+        before the exit by construction. HOLD sits just past DROP, with a
+        free gap, PRECISE, and another free gap still ahead of it before the
+        exit — subtracting only its own width landed a staged piece on
+        HOLD's far edge (or past it) instead of its entry. Read the LEADING
+        piece's own distance to the band's entry and carry that offset over
+        to the piece being staged, the same trick the exit-centring move
+        above uses to retarget a channel-wide reading onto one piece."""
         target = self._stage_target
         if target is None or target.gap_to_exit is None:
             return 0.0
@@ -1549,12 +1559,15 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         channel = channels.get(4)
         if channel is None:
             return 0.0
-        from perception.channel import SECTION_DEG
-
-        band_sections = getattr(channel, "hold_sections", None) or channel.precise_sections
-        if not band_sections:
+        has_hold = bool(getattr(channel, "hold_sections", None))
+        entry_gap = getattr(
+            state, "exit_com_forward_to_hold_deg" if has_hold else "exit_com_forward_to_precise_deg", None
+        )
+        pieces = getattr(state, "pieces", ())
+        if entry_gap is None or not pieces:
             return 0.0
-        return max(0.0, float(target.gap_to_exit) - len(band_sections) * SECTION_DEG)
+        to_entry = float(entry_gap) - float(pieces[0].com_forward_to_exit_deg)
+        return max(0.0, float(target.gap_to_exit) + to_entry)
 
     def _staging(self, state, stopped: bool, now: float) -> None:
         # Advance the platter until the DROP ZONE IS CLEAR — i.e. the new piece and

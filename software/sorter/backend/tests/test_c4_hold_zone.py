@@ -139,17 +139,26 @@ def test_keep_on_limit_still_guards_a_piece_resting_in_hold() -> None:
     assert limit == 40.0 - two_piece._KEEP_ON_MIN_GAP_DEG
 
 
-def test_stage_gap_targets_the_hold_band_when_the_channel_has_one() -> None:
+def test_stage_gap_targets_the_hold_bands_actual_entry_when_the_channel_has_one() -> None:
+    """HOLD is not adjacent to the exit (PRECISE and a free gap still sit
+    between HOLD's end and the exit), so this can't be sized off
+    ``gap_to_exit`` minus HOLD's own width — that would land the staged piece
+    on HOLD's far edge instead of its entry. It must read the leading piece's
+    own distance to HOLD's entry and carry that offset over."""
     ch, _ = _channel()
     now = time.monotonic()
-    staged = _piece(ch, 1, now, gap=200.0, zone=two_piece._ZONE_DROP)
+    staged = _piece(ch, 1, now, gap=250.0, zone=two_piece._ZONE_DROP)
     ch._stage_target = staged
     ch.gc.perception_service = SimpleNamespace(
         channels=lambda: {4: SimpleNamespace(precise_sections=range(45), hold_sections=range(10))}
     )
-    from perception.channel import SECTION_DEG
+    state = SimpleNamespace(
+        exit_com_forward_to_hold_deg=20.0,
+        exit_com_forward_to_precise_deg=120.0,  # must NOT be used: a hold band is configured
+        pieces=(SimpleNamespace(com_forward_to_exit_deg=220.0),),
+    )
 
-    assert ch._stageGap() == 200.0 - 10 * SECTION_DEG
+    assert ch._stageGap(state) == 50.0
 
 
 def test_stage_gap_falls_back_to_precise_without_a_hold_band() -> None:
@@ -157,14 +166,18 @@ def test_stage_gap_falls_back_to_precise_without_a_hold_band() -> None:
     staging at PRECISE, unchanged."""
     ch, _ = _channel()
     now = time.monotonic()
-    staged = _piece(ch, 1, now, gap=200.0, zone=two_piece._ZONE_DROP)
+    staged = _piece(ch, 1, now, gap=250.0, zone=two_piece._ZONE_DROP)
     ch._stage_target = staged
     ch.gc.perception_service = SimpleNamespace(
         channels=lambda: {4: SimpleNamespace(precise_sections=range(45), hold_sections=frozenset())}
     )
-    from perception.channel import SECTION_DEG
+    state = SimpleNamespace(
+        exit_com_forward_to_hold_deg=None,
+        exit_com_forward_to_precise_deg=20.0,
+        pieces=(SimpleNamespace(com_forward_to_exit_deg=220.0),),
+    )
 
-    assert ch._stageGap() == 200.0 - 45 * SECTION_DEG
+    assert ch._stageGap(state) == 50.0
 
 
 def test_stage_gap_is_zero_without_any_band_configured() -> None:
@@ -175,7 +188,13 @@ def test_stage_gap_is_zero_without_any_band_configured() -> None:
     ch.gc.perception_service = SimpleNamespace(
         channels=lambda: {4: SimpleNamespace(precise_sections=frozenset(), hold_sections=frozenset())}
     )
-    assert ch._stageGap() == 0.0
+    state = SimpleNamespace(
+        exit_com_forward_to_hold_deg=None,
+        exit_com_forward_to_precise_deg=None,
+        pieces=(SimpleNamespace(com_forward_to_exit_deg=220.0),),
+    )
+
+    assert ch._stageGap(state) == 0.0
 
 
 # --- ejecting must not skip precise ------------------------------------------
