@@ -1477,6 +1477,25 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         if gone_for > 0.0:
             return  # id missing (likely just dropped) — stop pushing, let it confirm
         if stopped:
+            if target.zone not in (_ZONE_PRECISE, _ZONE_EXIT):
+                # Classify + chute-aim can finish well before the target has
+                # physically reached precise (the hold band, and the gaps either
+                # side of it, add real travel distance a two-piece machine never
+                # had) — converge on precise's entry first, the same way staging
+                # does, so an eject never jumps a piece straight from hold to the
+                # exit, skipping the metering stop. Once it reads precise/exit,
+                # the centring move below takes over.
+                gap = state.exit_com_forward_to_precise_deg
+                if gap is not None and gap > self.ctx.config.precise_center_tolerance_deg:
+                    move = min(self.ctx.config.discharge_max_move_output_deg, gap)
+                    limit = self._keepOnLimit(exclude=target)
+                    if limit is not None:
+                        move = max(0.0, min(move, limit))
+                    if move > 0.0:
+                        self.startOutputMove(
+                            C4_TRAVEL_SIGN * move, self.ctx.config.precise_converge_speed_usteps_per_s
+                        )
+                return
             # The target's own gap to the middle of the fall-off. The channel's
             # reading is for its most forward piece, which can be another one
             # when the target blinks in a frame; a move sized for that one threw

@@ -512,6 +512,7 @@ class PerceptionService:
             "n_drop_sections": len(channel.drop_sections),
             "n_exit_sections": len(channel.exit_sections),
             "n_precise_sections": len(channel.precise_sections),
+            "n_hold_sections": len(channel.hold_sections),
         }
 
 

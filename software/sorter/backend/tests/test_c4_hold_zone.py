@@ -176,3 +176,76 @@ def test_stage_gap_is_zero_without_any_band_configured() -> None:
         channels=lambda: {4: SimpleNamespace(precise_sections=frozenset(), hold_sections=frozenset())}
     )
     assert ch._stageGap() == 0.0
+
+
+# --- ejecting must not skip precise ------------------------------------------
+#
+# Classify + chute-aim can finish well before a head staged into HOLD has
+# physically travelled on to PRECISE (the band, and the gaps either side of
+# it, add real distance a two-piece machine never had). Before this fix,
+# _ejecting() aimed every eject move at the exit's centre regardless of where
+# the target actually was, so a head still sitting in HOLD (or the gap before
+# or after it) got carried straight to the exit in one move, never stopping
+# in PRECISE at all.
+
+
+def test_ejecting_converges_on_precise_first_when_the_target_is_still_in_hold() -> None:
+    ch, moves = _channel()
+    now = time.monotonic()
+    speeds: list[int] = []
+    ch.startOutputMove = lambda deg, speed: (moves.append(deg), speeds.append(speed), True)[-1]
+    target = _piece(ch, 1, now, gap=160.0, zone=two_piece._ZONE_HOLD, obj=_classified())
+    ch._eject_target = target
+    ch._phase, ch._phase_started_at = _Phase.EJECTING, now
+    state = SimpleNamespace(
+        exit_com_forward_to_precise_deg=60.0,
+        # Must NOT be used while the target is still short of precise: a much
+        # bigger value than the precise gap would expose a fall-through to the
+        # old exit-centring branch immediately.
+        exit_com_forward_to_center_deg=220.0,
+        pieces=(SimpleNamespace(com_forward_to_exit_deg=220.0),),
+    )
+
+    ch._ejecting(state, True, now)
+
+    assert moves == [two_piece.C4_TRAVEL_SIGN * 60.0]
+    assert speeds == [ch.ctx.config.precise_converge_speed_usteps_per_s]
+
+
+def test_ejecting_stops_converging_once_precise_is_reached() -> None:
+    """Within tolerance of precise's entry: no move yet (next tick's zone read
+    will have caught up to PRECISE), but no jump to the exit either."""
+    ch, moves = _channel()
+    now = time.monotonic()
+    target = _piece(ch, 1, now, gap=160.0, zone=two_piece._ZONE_NONE, obj=_classified())
+    ch._eject_target = target
+    ch._phase, ch._phase_started_at = _Phase.EJECTING, now
+    state = SimpleNamespace(
+        exit_com_forward_to_precise_deg=1.0,  # within precise_center_tolerance_deg (2.0)
+        exit_com_forward_to_center_deg=180.0,
+        pieces=(SimpleNamespace(com_forward_to_exit_deg=180.0),),
+    )
+
+    ch._ejecting(state, True, now)
+
+    assert moves == []
+
+
+def test_ejecting_centres_on_the_exit_once_the_target_reads_precise_or_exit() -> None:
+    """Unchanged behaviour once the target has actually reached PRECISE or
+    EXIT: the existing centring move fires, same as before this fix."""
+    for zone in (two_piece._ZONE_PRECISE, two_piece._ZONE_EXIT):
+        ch, moves = _channel()
+        now = time.monotonic()
+        target = _piece(ch, 1, now, gap=12.0, zone=zone, obj=_classified())
+        ch._eject_target = target
+        ch._phase, ch._phase_started_at = _Phase.EJECTING, now
+        state = SimpleNamespace(
+            exit_com_forward_to_precise_deg=0.0,
+            exit_com_forward_to_center_deg=9.0,
+            pieces=(SimpleNamespace(com_forward_to_exit_deg=9.0),),
+        )
+
+        ch._ejecting(state, True, now)
+
+        assert moves == [two_piece.C4_TRAVEL_SIGN * 12.0], f"zone={zone}"

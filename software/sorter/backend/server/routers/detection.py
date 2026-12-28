@@ -158,8 +158,8 @@ def perception_debug_annotated(channel_id: int):
         f"core={info.get('core_mask_name')}  infer="
         + (f"{infer_ms:.0f}ms" if isinstance(infer_ms, (int, float)) else "?"),
         f"CROPPED (production): raw={n_raw} kept(green)={n_kept} rejected(orange)={n_raw - n_kept}",
-        f"state: pieces={state.n_pieces} in_drop={state.in_drop} in_exit={state.in_exit} in_precise={state.in_precise}",
-        f"sections drop={info['n_drop_sections']} exit={info['n_exit_sections']} precise={info['n_precise_sections']}",
+        f"state: pieces={state.n_pieces} in_drop={state.in_drop} in_exit={state.in_exit} in_precise={state.in_precise} in_hold={state.exit_com_in_hold}",
+        f"sections drop={info['n_drop_sections']} exit={info['n_exit_sections']} precise={info['n_precise_sections']} hold={info['n_hold_sections']}",
     ]
     return _draw_perception_debug(
         info, channel, frame=frame,
@@ -210,7 +210,7 @@ def perception_debug_fullframe(channel_id: int):
         + (f"  (age {age_s:.1f}s)" if age_s > 1.0 else ""),
         f"FULL-FRAME (no crop): raw={len(ff)} in-mask(green)={len(on_ff)} outside(orange)={len(ff) - len(on_ff)}",
         f"vs CROPPED production raw={n_crop_raw} kept={len(info['on_channel_bboxes'])}",
-        f"state: pieces={state.n_pieces} in_drop={state.in_drop} in_exit={state.in_exit} in_precise={state.in_precise}",
+        f"state: pieces={state.n_pieces} in_drop={state.in_drop} in_exit={state.in_exit} in_precise={state.in_precise} in_hold={state.exit_com_in_hold}",
     ]
     return _draw_perception_debug(
         info, channel, frame=frame, raw_bboxes=ff, on_bboxes=on_ff, panel_lines=lines,
