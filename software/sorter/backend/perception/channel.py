@@ -51,10 +51,6 @@ class ChannelDef:
     # tell the two apart.
     exit_sections: frozenset[int]
     precise_sections: frozenset[int] = frozenset()
-    # A parking band just past ``drop_sections``, well short of ``exit_sections``
-    # (not unioned into it — HOLD is nowhere near the exit). Empty when the
-    # channel has no hold zone configured.
-    hold_sections: frozenset[int] = frozenset()
     # When True the piece travels REVERSE (decreasing relative angle) toward the
     # exit, so the forward-distance arc math measures the gap to the FAR edge of
     # the exit-only arc instead of the near edge (see ``arcs._leadingExitApproach``).
@@ -84,7 +80,6 @@ def buildChannelDef(
     drop_arc: tuple[float, float] | None,
     exit_arc: tuple[float, float] | None,
     precise_arc: tuple[float, float] | None,
-    hold_arc: tuple[float, float] | None = None,
     arc_center: tuple[float, float] | None = None,
 ) -> ChannelDef:
     """Pure builder, in frame coordinates. ``arc_center`` is the ring's center,
@@ -121,7 +116,6 @@ def buildChannelDef(
         drop_sections=sections(drop_arc),
         exit_sections=sections(exit_arc) | precise_sections,
         precise_sections=precise_sections,
-        hold_sections=sections(hold_arc),
         reverse=channel_id in REVERSE_TRAVEL_CHANNELS,
         exit_margin_mask=(
             _exitMarginMask(mask, center, exit_arc)
@@ -137,7 +131,6 @@ def channelDefFor(zones: ChannelZones, frame_shape: tuple[int, int]) -> ChannelD
     h, w = frame_shape
     live = zones.scaledTo((w, h))
     precise = live.precise
-    hold = live.hold
     return buildChannelDef(
         channel_id=live.channel,
         polygon=np.asarray(channelPolygon(live), dtype=np.float64),
@@ -146,7 +139,6 @@ def channelDefFor(zones: ChannelZones, frame_shape: tuple[int, int]) -> ChannelD
         drop_arc=(live.drop.start, live.drop.end),
         exit_arc=(live.exit.start, live.exit.end),
         precise_arc=(precise.start, precise.end) if precise is not None else None,
-        hold_arc=(hold.start, hold.end) if hold is not None else None,
         arc_center=live.ring.center,
     )
 

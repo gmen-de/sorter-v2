@@ -32,8 +32,6 @@ from .arcs import (
     bboxWithinMaskExtent,
     comForwardToPreciseEntryDeg,
     comInPreciseZone,
-    comForwardToHoldEntryDeg,
-    comInHoldZone,
     exitComForwardDeg,
     exitComForwardToCenterDeg,
     forwardClearanceToExitDeg,
@@ -682,10 +680,6 @@ class InferenceWorker:
                     bboxes, ch_def
                 )
                 exit_com_in_precise = comInPreciseZone(bboxes, ch_def)
-                exit_com_forward_to_hold_deg = comForwardToHoldEntryDeg(
-                    bboxes, ch_def
-                )
-                exit_com_in_hold = comInHoldZone(bboxes, ch_def)
                 pieces = tuple(
                     PieceObservation(
                         com_forward_to_exit_deg=gap,
@@ -720,8 +714,6 @@ class InferenceWorker:
                     exit_com_forward_to_center_deg=exit_com_forward_to_center_deg,
                     exit_com_forward_to_precise_deg=exit_com_forward_to_precise_deg,
                     exit_com_in_precise=exit_com_in_precise,
-                    exit_com_forward_to_hold_deg=exit_com_forward_to_hold_deg,
-                    exit_com_in_hold=exit_com_in_hold,
                     pieces=pieces,
                     merged=merged_groups,
                 )

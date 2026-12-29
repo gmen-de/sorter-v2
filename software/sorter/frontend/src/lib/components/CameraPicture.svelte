@@ -23,7 +23,6 @@
 	// The operating feed's colours, as perception's debug pictures draw them.
 	const ZONE_FILL = {
 		drop: 'rgb(0 128 255 / 0.15)',
-		hold: 'rgb(0 200 200 / 0.15)',
 		exit: 'rgb(255 64 0 / 0.15)',
 		precise: 'rgb(255 0 255 / 0.15)'
 	} as const;
@@ -172,7 +171,7 @@
 		height: number,
 		px: number
 	) {
-		for (const name of ['precise', 'exit', 'hold', 'drop'] as const) {
+		for (const name of ['precise', 'exit', 'drop'] as const) {
 			trace(g, shapes[name], width, height);
 			g.fillStyle = ZONE_FILL[name];
 			g.fill('evenodd');

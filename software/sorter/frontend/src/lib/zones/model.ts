@@ -1,13 +1,13 @@
 // A channel's zones, as the machine keeps them (backend/zones/model.py): a ring
-// around the channel's center and four arcs along it, drop, a hold band just
-// after drop, a precise sliver just before the exit, and exit. Angles are
-// image angles in degrees, increasing clockwise on screen, around the center;
-// a span runs forward from start to end, the way pieces travel. The ring's
-// inner circle may have a center of its own (`inner_center`): the hub stands
-// above the rotor, so from the camera it looks shifted against the rotor's
-// edge. Pixels are the camera's, in the zones' own frame (`frame`).
+// around the channel's center and three arcs along it, drop, exit and a precise
+// sliver just before the exit. Angles are image angles in degrees, increasing
+// clockwise on screen, around the center; a span runs forward from start to
+// end, the way pieces travel. The ring's inner circle may have a center of its
+// own (`inner_center`): the hub stands above the rotor, so from the camera it
+// looks shifted against the rotor's edge. Pixels are the camera's, in the
+// zones' own frame (`frame`).
 
-export type ZoneName = 'drop' | 'hold' | 'precise' | 'exit';
+export type ZoneName = 'drop' | 'precise' | 'exit';
 export type Part = 'ring' | ZoneName;
 export type Source = 'default' | 'drawn' | 'found' | 'learned';
 export type Point = [number, number];
@@ -24,15 +24,13 @@ export type ChannelZones = {
 	drop: Span;
 	exit: Span;
 	precise_width: number;
-	hold_width: number;
-	hold_gap: number;
 	reference_angle: number;
 	locked: Part[];
 	source: Partial<Record<Part, Source>>;
 	updated_at?: number;
 };
 
-export const PARTS: Part[] = ['ring', 'drop', 'hold', 'precise', 'exit'];
+export const PARTS: Part[] = ['ring', 'drop', 'precise', 'exit'];
 export const MIN_SPAN_DEG = 1;
 export const MIN_RING_PX = 4;
 // The inner circle's center stays within this share of its radius of the
@@ -65,19 +63,8 @@ export function precise(zones: ChannelZones): Span | null {
 	return { start: normalizeAngle(zones.exit.start - zones.precise_width), end: zones.exit.start };
 }
 
-// A parking band just after drop, `hold_width` degrees wide, for a piece
-// staged out of drop while an earlier one still occupies precise. Starts
-// `hold_gap` degrees past drop's end, so it does not sit flush against drop.
-export function hold(zones: ChannelZones): Span | null {
-	if (zones.hold_width <= 0) return null;
-	const start = normalizeAngle(zones.drop.end + zones.hold_gap);
-	return { start, end: normalizeAngle(start + zones.hold_width) };
-}
-
 export function zoneSpan(zones: ChannelZones, name: ZoneName): Span | null {
-	if (name === 'precise') return precise(zones);
-	if (name === 'hold') return hold(zones);
-	return zones[name];
+	return name === 'precise' ? precise(zones) : zones[name];
 }
 
 export function isLocked(zones: ChannelZones, part: Part): boolean {
@@ -181,19 +168,12 @@ export function moveEdge(zones: ChannelZones, name: ZoneName, edge: 'start' | 'e
 		const width = forwardDeg(normalizeAngle(angle), zones.exit.start);
 		return drawn({ ...zones, precise_width: Math.min(120, width > 240 ? 0 : width) }, 'precise');
 	}
-	if (name === 'hold') {
-		// The band starts hold_gap past drop's end: only its end moves, and so its width.
-		const start = normalizeAngle(zones.drop.end + zones.hold_gap);
-		const width = forwardDeg(start, normalizeAngle(angle));
-		return drawn({ ...zones, hold_width: Math.min(120, width > 240 ? 0 : width) }, 'hold');
-	}
 	const span = zones[name];
 	return withSpan(zones, name, edge === 'start' ? { start: angle, end: span.end } : { start: span.start, end: angle });
 }
 
 export function moveZone(zones: ChannelZones, name: ZoneName, byDeg: number): ChannelZones {
 	if (name === 'precise') return moveZone(zones, 'exit', byDeg);
-	if (name === 'hold') return moveZone(zones, 'drop', byDeg);
 	const span = zones[name];
 	return withSpan(zones, name, { start: span.start + byDeg, end: span.end + byDeg });
 }
@@ -202,18 +182,10 @@ export function widen(zones: ChannelZones, name: ZoneName, byDeg: number): Chann
 	if (name === 'precise') {
 		return drawn({ ...zones, precise_width: Math.max(0, Math.min(120, zones.precise_width + byDeg)) }, 'precise');
 	}
-	if (name === 'hold') {
-		return drawn({ ...zones, hold_width: Math.max(0, Math.min(120, zones.hold_width + byDeg)) }, 'hold');
-	}
 	const span = zones[name];
 	const width = Math.max(MIN_SPAN_DEG, spanWidth(span) + byDeg);
 	const middle = spanMiddle(span);
 	return withSpan(zones, name, { start: middle - width / 2, end: middle + width / 2 });
-}
-
-// The gap between drop's end and the hold band's start.
-export function widenGap(zones: ChannelZones, byDeg: number): ChannelZones {
-	return drawn({ ...zones, hold_gap: Math.max(0, Math.min(90, zones.hold_gap + byDeg)) }, 'hold');
 }
 
 export function setRadius(

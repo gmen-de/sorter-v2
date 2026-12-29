@@ -304,13 +304,10 @@ def test_the_eject_turn_stops_short_of_dropping_the_piece_behind() -> None:
     ch._phase, ch._phase_started_at = _Phase.EJECTING, now
     state = SimpleNamespace(
         exit_com_forward_to_center_deg=12.0,
-        # The leading piece (the target, already at the exit) is past precise:
-        # a small negative reading, same convention as comForwardToPreciseEntryDeg.
-        exit_com_forward_to_precise_deg=-2.0,
         pieces=(SimpleNamespace(com_forward_to_exit_deg=10.0),),
     )
     ch.gc.perception_service = SimpleNamespace(
-        channels=lambda: {4: SimpleNamespace(precise_sections=range(45), hold_sections=frozenset())}
+        channels=lambda: {4: SimpleNamespace(precise_sections=range(45))}
     )
 
     ch._ejecting(state, True, now)

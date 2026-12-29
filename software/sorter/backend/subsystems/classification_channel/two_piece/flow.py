@@ -34,15 +34,13 @@ LOG_TAG = "[C4-2PIECE]"
 # perception.arcs._region_lookup / PieceObservation.zone_code values. The
 # classification channel is a rotating platter viewed from above; pieces travel
 # FORWARD (one way, never reversed) through these zones in this order:
-#   DROP -> HOLD (a parking band, only on channels with one configured) ->
-#   PRECISE (the holding region) -> EXIT (the fall-off)
-# Anything that has LEFT the drop zone (HOLD, PRECISE, EXIT, or the unnamed gap
-# NONE between them) is "forward" and part of the processing queue.
+#   DROP  -> PRECISE (the holding region) -> EXIT (the fall-off)
+# Anything that has LEFT the drop zone (PRECISE, EXIT, or the unnamed gap NONE
+# between them) is "forward" and part of the processing queue.
 _ZONE_NONE = 0
 _ZONE_DROP = 1
 _ZONE_EXIT = 2
 _ZONE_PRECISE = 3
-_ZONE_HOLD = 4
 
 
 def _boxArea(po) -> float:
@@ -345,7 +343,6 @@ class _TrackedPiece:
             _ZONE_DROP: "in the drop zone",
             _ZONE_EXIT: "at the exit",
             _ZONE_PRECISE: "waiting in the holding area",
-            _ZONE_HOLD: "in the holding buffer",
         }.get(self.zone, "on its way from the drop zone to the holding area")
 
 
@@ -1477,25 +1474,6 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         if gone_for > 0.0:
             return  # id missing (likely just dropped) — stop pushing, let it confirm
         if stopped:
-            if target.zone not in (_ZONE_PRECISE, _ZONE_EXIT):
-                # Classify + chute-aim can finish well before the target has
-                # physically reached precise (the hold band, and the gaps either
-                # side of it, add real travel distance a two-piece machine never
-                # had) — converge on precise's entry first, the same way staging
-                # does, so an eject never jumps a piece straight from hold to the
-                # exit, skipping the metering stop. Once it reads precise/exit,
-                # the centring move below takes over.
-                gap = state.exit_com_forward_to_precise_deg
-                if gap is not None and gap > self.ctx.config.precise_center_tolerance_deg:
-                    move = min(self.ctx.config.discharge_max_move_output_deg, gap)
-                    limit = self._keepOnLimit(exclude=target)
-                    if limit is not None:
-                        move = max(0.0, min(move, limit))
-                    if move > 0.0:
-                        self.startOutputMove(
-                            C4_TRAVEL_SIGN * move, self.ctx.config.precise_converge_speed_usteps_per_s
-                        )
-                return
             # The target's own gap to the middle of the fall-off. The channel's
             # reading is for its most forward piece, which can be another one
             # when the target blinks in a frame; a move sized for that one threw
@@ -1511,7 +1489,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 # to bring the piece being staged to the holding band, so the
                 # staging that follows has nothing left to do — short of bringing
                 # a piece waiting behind the head up to the exit.
-                move = max(gap, self._stageGap(state))
+                move = max(gap, self._stageGap())
                 move = min(self.ctx.config.discharge_max_move_output_deg, move)
                 limit = self._keepOnLimit(exclude=target)
                 if limit is not None:
@@ -1536,48 +1514,20 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             limit = room if limit is None else min(limit, room)
         return limit
 
-    def _stageGap(self, state) -> float:
+    def _stageGap(self) -> float:
         """How far the piece being staged is from the start of the holding band
-        it should aim for: the hold zone when the channel has one configured
-        (a piece coming out of drop parks there, not at precise, so a third
-        piece can queue), else the precise zone, as before. 0 when unknown.
-
-        The band's entry is not simply ``gap_to_exit`` minus the band's own
-        width: that was only ever true for PRECISE, which is pinned right
-        before the exit by construction. HOLD sits just past DROP, with a
-        free gap, PRECISE, and another free gap still ahead of it before the
-        exit — subtracting only its own width landed a staged piece on
-        HOLD's far edge (or past it) instead of its entry. Read the LEADING
-        piece's own distance to the band's entry and carry that offset over
-        to the piece being staged, the same trick the exit-centring move
-        above uses to retarget a channel-wide reading onto one piece."""
+        (the precise zone); 0 when unknown."""
         target = self._stage_target
         if target is None or target.gap_to_exit is None:
             return 0.0
         perception_service = getattr(self.gc, "perception_service", None)
         channels = perception_service.channels() if perception_service is not None else {}
         channel = channels.get(4)
-        if channel is None:
+        if channel is None or not channel.precise_sections:
             return 0.0
-        has_hold = bool(getattr(channel, "hold_sections", None))
-        entry_gap = getattr(
-            state, "exit_com_forward_to_hold_deg" if has_hold else "exit_com_forward_to_precise_deg", None
-        )
-        pieces = getattr(state, "pieces", ())
-        if entry_gap is None or not pieces:
-            return 0.0
-        entry_gap = float(entry_gap)
-        tol = self.ctx.config.precise_center_tolerance_deg
-        lead_to_exit = getattr(state, "exit_com_forward_deg", None)
-        # The leading piece's own entry-gap reading wraps to (-180, 180]
-        # (comForwardToHoldEntryDeg/comForwardToPreciseEntryDeg): a piece that
-        # lands far up the drop zone reads as a small/negative gap when it is
-        # really a near-full turn short. Un-wrap using its own raw
-        # forward-to-exit reading before carrying the offset over.
-        if entry_gap <= tol and lead_to_exit is not None and lead_to_exit > 180.0:
-            entry_gap += 360.0
-        to_entry = entry_gap - float(pieces[0].com_forward_to_exit_deg)
-        return max(0.0, float(target.gap_to_exit) + to_entry)
+        from perception.channel import SECTION_DEG
+
+        return max(0.0, float(target.gap_to_exit) - len(channel.precise_sections) * SECTION_DEG)
 
     def _staging(self, state, stopped: bool, now: float) -> None:
         # Advance the platter until the DROP ZONE IS CLEAR — i.e. the new piece and
@@ -1607,18 +1557,23 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             self._stage_target = None
             self._enterPhase(_Phase.WAITING)
             return
-        # Size the nudge by the piece being staged's own gap to the band it
-        # should park in — HOLD's entry when the channel has one configured,
-        # else PRECISE's, the same target _ejecting's combined move uses
-        # (_stageGap) — so it converges there instead of wherever the quick
-        # drop-clear stop below happens to leave it. Once within tolerance (or
-        # the gap can't be read), fall back to a fixed step to keep pushing
-        # the clump out.
-        gap = self._stageGap(state)
+        # Size the nudge by the leading piece's gap to the precise entry so the head
+        # converges onto the holding band; once the leading piece is already at/past
+        # precise (gap <= tol) but the drop zone still isn't clear, fall back to a
+        # fixed step to keep pushing the clump out.
+        gap = state.exit_com_forward_to_precise_deg
         move = _STAGE_STEP_DEG
         tol = self.ctx.config.precise_center_tolerance_deg
-        if gap > tol:
-            move = min(self.ctx.config.discharge_max_move_output_deg, gap)
+        if gap is not None:
+            lead_to_exit = state.exit_com_forward_deg
+            # comForwardToPreciseEntryDeg wraps to (-180, 180]; a piece that lands
+            # far up the drop zone reads as a small/negative gap when it is really a
+            # near-full turn short. Un-wrap when the leading gap-to-exit shows it is
+            # clearly upstream.
+            if gap <= tol and lead_to_exit is not None and lead_to_exit > 180.0:
+                gap += 360.0
+            if gap > tol:
+                move = min(self.ctx.config.discharge_max_move_output_deg, gap)
         # Clearing the drop zone must not push the piece waiting for the chute
         # off the exit before its bin is aimed. When there is no room left, the
         # cycle goes on from WAITING: that piece is aimed and ejected, and the
@@ -1824,7 +1779,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         tp.trace[f"{name}_at"] = time.time()
         tp.trace[f"{name}_gap_deg"] = None if gap is None else round(float(gap), 1)
         tp.trace[f"{name}_zone"] = {
-            _ZONE_DROP: "drop", _ZONE_EXIT: "exit", _ZONE_PRECISE: "precise", _ZONE_HOLD: "hold",
+            _ZONE_DROP: "drop", _ZONE_EXIT: "exit", _ZONE_PRECISE: "precise",
         }.get(tp.zone, "between")
         tp.trace[f"{name}_platter_turning"] = getattr(self, "_phase", _Phase.WAITING) != _Phase.WAITING
 

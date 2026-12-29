@@ -6,9 +6,7 @@ import pytest
 
 from defs.consts import CLASSIFICATION_CHANNEL_CLOCKWISE
 from perception.arcs import (
-    comForwardToHoldEntryDeg,
     comForwardToPreciseEntryDeg,
-    comInHoldZone,
     comInPreciseZone,
     exitComForwardDeg,
 )
@@ -26,7 +24,7 @@ def _bbox_at(theta_deg: float) -> tuple[int, int, int, int]:
     return (ix - 1, iy - 1, ix + 1, iy + 1)
 
 
-def _make_channel(channel_id: int, *, reverse: bool | None = None, hold_arc=None):
+def _make_channel(channel_id: int, *, reverse: bool | None = None):
     # Full-frame polygon → every bbox center is "on channel"; we are testing the
     # angle math, not the mask.
     poly = np.array([[0, 0], [400, 0], [400, 400], [0, 400]], dtype=np.float64)
@@ -38,7 +36,6 @@ def _make_channel(channel_id: int, *, reverse: bool | None = None, hold_arc=None
         drop_arc=(200.0, 260.0),
         exit_arc=(120.0, 160.0),
         precise_arc=(160.0, 190.0),
-        hold_arc=hold_arc,
         arc_center=CENTER,
     )
     return channel if reverse is None else replace(channel, reverse=reverse)
@@ -106,35 +103,3 @@ def test_direction_changes_entry_edge_for_the_same_channel_and_piece() -> None:
     rev_gap = exitComForwardDeg([_bbox_at(100.0)], rev)
     assert rev_gap is not None
     assert rev_gap > 250.0
-
-
-def test_hold_zone_is_empty_without_a_hold_arc() -> None:
-    ch = _make_channel(4, reverse=False)
-    assert comInHoldZone([_bbox_at(270.0)], ch) is False
-    assert comForwardToHoldEntryDeg([_bbox_at(270.0)], ch) is None
-
-
-def test_forward_hold_gap_targets_near_entry_edge() -> None:
-    # hold arc [260, 280): starts right where drop (200,260) ends.
-    channel = _make_channel(4, reverse=False, hold_arc=(260.0, 280.0))
-    assert comInHoldZone([_bbox_at(240.0)], channel) is False
-    gap = comForwardToHoldEntryDeg([_bbox_at(240.0)], channel)
-    assert gap is not None
-    assert abs(gap - 20.0) < 3.0
-    assert comInHoldZone([_bbox_at(261.0)], channel) is True
-    inside_gap = comForwardToHoldEntryDeg([_bbox_at(261.0)], channel)
-    assert inside_gap is not None
-    assert -3.0 < inside_gap <= 0.0
-
-
-def test_reverse_hold_gap_targets_entry_edge() -> None:
-    ch = _make_channel(4, reverse=True, hold_arc=(260.0, 280.0))
-    # reverse travel enters the hold band at its high edge (~279).
-    assert comInHoldZone([_bbox_at(340.0)], ch) is False
-    far = comForwardToHoldEntryDeg([_bbox_at(340.0)], ch)
-    assert far is not None
-    assert abs(far - (340.0 - 279.0)) < 3.0
-    assert comInHoldZone([_bbox_at(279.0)], ch) is True
-    at = comForwardToHoldEntryDeg([_bbox_at(279.0)], ch)
-    assert at is not None
-    assert abs(at) < 3.0

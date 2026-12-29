@@ -448,43 +448,6 @@ def comInPreciseZone(bboxes: Iterable[Bbox], channel: ChannelDef) -> bool:
     return best[1] in channel.precise_sections
 
 
-def comForwardToHoldEntryDeg(
-    bboxes: Iterable[Bbox], channel: ChannelDef
-) -> float | None:
-    """Signed travel-direction distance (output degrees) from the LEADING
-    on-channel piece's COM to the BEGINNING (entry edge) of the HOLD arc — the
-    edge the piece reaches first. A piece staged out of DROP converges onto
-    this instead of jumping straight to PRECISE, so a channel can queue a
-    third piece: one in HOLD, one in PRECISE/EXIT, one in DROP.
-
-    Same leading-piece selection and sign convention as
-    ``comForwardToPreciseEntryDeg`` (> 0 = advance toward the hold entry; <= 0
-    = at/past it). ``None`` when there is no on-channel piece or the channel
-    has no hold arc."""
-    best = _leadingExitApproach(bboxes, channel)
-    reverse = bool(getattr(channel, "reverse", False))
-    entry_rel = _arcEntryRelativeDeg(channel.hold_sections, reverse)
-    if best is None or entry_rel is None:
-        return None
-    com_rel = float(best[1]) * SECTION_DEG
-    if reverse:
-        gap = (com_rel - entry_rel) % 360.0
-    else:
-        gap = (entry_rel - com_rel) % 360.0
-    if gap > 180.0:
-        gap -= 360.0
-    return gap
-
-
-def comInHoldZone(bboxes: Iterable[Bbox], channel: ChannelDef) -> bool:
-    """True when the LEADING piece's center-of-mass section lies in the HOLD
-    zone — the parking band between DROP and PRECISE."""
-    best = _leadingExitApproach(bboxes, channel)
-    if best is None:
-        return False
-    return best[1] in channel.hold_sections
-
-
 def exitOnlyCenterOffsetDeg(channel: ChannelDef) -> float | None:
     """Forward distance (output degrees) from the exit-only entry (near) edge to
     the CENTER of the exit-only (fall-off) arc. Static per-channel geometry;
@@ -517,7 +480,7 @@ def exitComForwardToCenterDeg(
 
 _AREA_GRID_N = 12  # 12x12 = 144 sample points per bbox; ample for area majority
 
-# Per-channel cached region lookup: section_id → 0=none 1=drop 2=exit_only 3=precise 4=hold.
+# Per-channel cached region lookup: section_id → 0=none 1=drop 2=exit_only 3=precise.
 # Kept per channel_id together with the section sets it was built from: zones
 # saved while running give the channel a new ChannelDef with new sets, and a
 # table kept by channel_id alone went on naming each piece's zone by the old
@@ -526,12 +489,7 @@ _region_lookup_cache: dict[int, tuple[tuple[frozenset[int], ...], np.ndarray]] =
 
 
 def _region_lookup(channel: ChannelDef) -> np.ndarray:
-    zones = (
-        channel.drop_sections,
-        channel.exit_sections,
-        channel.precise_sections,
-        channel.hold_sections,
-    )
+    zones = (channel.drop_sections, channel.exit_sections, channel.precise_sections)
     cached = _region_lookup_cache.get(channel.channel_id)
     if cached is not None and all(a is b for a, b in zip(cached[0], zones)):
         return cached[1]
@@ -543,8 +501,6 @@ def _region_lookup(channel: ChannelDef) -> np.ndarray:
         lut[int(s) % SECTION_COUNT] = 2
     for s in channel.precise_sections:
         lut[int(s) % SECTION_COUNT] = 3
-    for s in channel.hold_sections:
-        lut[int(s) % SECTION_COUNT] = 4
     _region_lookup_cache[channel.channel_id] = (zones, lut)
     return lut
 
@@ -600,8 +556,8 @@ def orderedPieceObservations(
     ``_leadingExitApproach`` — whose single result is exactly this list's head —
     so the leading piece agrees across both. ``region_code`` is the
     ``_region_lookup`` code at the COM section (0 none, 1 drop, 2 exit_only,
-    3 precise, 4 hold). ``[]`` when the channel has no exit arc (no travel
-    reference) or no on-channel piece.
+    3 precise). ``[]`` when the channel has no exit arc (no travel reference) or
+    no on-channel piece.
 
     The scalar ``exit_com_*`` helpers collapse the channel to its single leading
     piece; this exposes the whole channel so a multi-piece holding flow can tell

@@ -16,7 +16,6 @@ import numpy as np
 ZONE_DROP_COLOR = (255, 128, 0)
 ZONE_EXIT_COLOR = (0, 64, 255)
 ZONE_PRECISE_COLOR = (255, 0, 255)
-ZONE_HOLD_COLOR = (0, 200, 200)
 ON_CHANNEL_COLOR = (0, 255, 0)
 REJECTED_COLOR = (0, 165, 255)
 CHANNEL_OUTLINE_COLOR = (255, 255, 0)
@@ -48,7 +47,6 @@ def _zoneKey(channel: Any) -> tuple:
         tuple(sorted(int(v) for v in channel.drop_sections)),
         tuple(sorted(int(v) for v in exit_only_sections)),
         tuple(sorted(int(v) for v in channel.precise_sections)),
-        tuple(sorted(int(v) for v in getattr(channel, "hold_sections", frozenset()))),
     )
 
 
@@ -85,7 +83,7 @@ def _scaledMask(mask: np.ndarray, target_h: int, target_w: int, cache_key: tuple
 
 def channelZoneOverlay(
     channel: Any,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     if channel is None:
         return None
     exit_only_sections = frozenset(channel.exit_sections - channel.precise_sections)
@@ -104,9 +102,8 @@ def channelZoneOverlay(
     drop_mask = np.zeros((h, w), dtype=np.uint8)
     exit_mask = np.zeros((h, w), dtype=np.uint8)
     precise_mask = np.zeros((h, w), dtype=np.uint8)
-    hold_mask = np.zeros((h, w), dtype=np.uint8)
     if xs.size == 0:
-        result = (overlay, drop_mask, exit_mask, precise_mask, hold_mask)
+        result = (overlay, drop_mask, exit_mask, precise_mask)
         _ZONE_OVERLAY_CACHE[key] = result
         return result
 
@@ -124,7 +121,6 @@ def channelZoneOverlay(
     precise_sections = set(int(v) for v in channel.precise_sections)
     exit_only = set(int(v) for v in exit_only_sections)
     drop_sections = set(int(v) for v in channel.drop_sections)
-    hold_sections = set(int(v) for v in getattr(channel, "hold_sections", frozenset()))
 
     if precise_sections:
         precise_hit = np.isin(sections, list(precise_sections))
@@ -134,16 +130,12 @@ def channelZoneOverlay(
         exit_hit = np.isin(sections, list(exit_only))
         exit_mask[ys[exit_hit], xs[exit_hit]] = 255
         overlay[ys[exit_hit], xs[exit_hit]] = ZONE_EXIT_COLOR
-    if hold_sections:
-        hold_hit = np.isin(sections, list(hold_sections))
-        hold_mask[ys[hold_hit], xs[hold_hit]] = 255
-        overlay[ys[hold_hit], xs[hold_hit]] = ZONE_HOLD_COLOR
     if drop_sections:
         drop_hit = np.isin(sections, list(drop_sections))
         drop_mask[ys[drop_hit], xs[drop_hit]] = 255
         overlay[ys[drop_hit], xs[drop_hit]] = ZONE_DROP_COLOR
 
-    result = (overlay, drop_mask, exit_mask, precise_mask, hold_mask)
+    result = (overlay, drop_mask, exit_mask, precise_mask)
     _ZONE_OVERLAY_CACHE[key] = result
     return result
 
@@ -194,10 +186,10 @@ def _rings(mask: np.ndarray, mode: int, width: int, height: int) -> list[list[fl
 
 
 def feedZoneShapes(channel: Any, width: int) -> dict[str, Any] | None:
-    """The live feed's zones as shapes: each zone's area (``drop``, ``hold``,
-    ``exit``, ``precise``, filled even-odd so a hole stays a hole), the
-    channel's ``outline`` and the exit ``margin``. Traced at ``width`` pixels
-    across, the size the feed is sent at;
+    """The live feed's zones as shapes: each zone's area (``drop``, ``exit``,
+    ``precise``, filled even-odd so a hole stays a hole), the channel's
+    ``outline`` and the exit ``margin``. Traced at ``width`` pixels across, the
+    size the feed is sent at;
     the same sections as ``channelZoneOverlay``, without its full-resolution
     pass."""
     mask = np.asarray(channel.mask)
@@ -224,14 +216,12 @@ def feedZoneShapes(channel: Any, width: int) -> dict[str, Any] | None:
     ) % 360.0
     sections = np.floor(rel).astype(np.int32) % 360
 
-    # Where zones overlap, the drop zone shows, then the hold zone, then the
-    # exit zone, then the precise zone: each pixel belongs to one, matching
-    # channelZoneOverlay's draw order (drop drawn last there, so it wins).
+    # Where zones overlap, the drop zone shows, then the exit zone, then the
+    # precise zone: each pixel belongs to one, as in channelZoneOverlay.
     taken = np.zeros(len(xs), dtype=bool)
     areas: dict[str, list[list[float]]] = {}
     for name, picked in (
         ("drop", channel.drop_sections),
-        ("hold", getattr(channel, "hold_sections", frozenset())),
         ("exit", channel.exit_sections - channel.precise_sections),
         ("precise", channel.precise_sections),
     ):
