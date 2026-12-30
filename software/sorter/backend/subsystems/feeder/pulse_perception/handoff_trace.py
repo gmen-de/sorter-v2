@@ -189,9 +189,13 @@ class FeedTrace:
     def __init__(self) -> None:
         self._open: Optional[dict[str, Any]] = None
         self._c2 = _NewPieces()
+        # New pieces seen on C2 since the start, for whoever wants to know
+        # whether one came.
+        self.landings = 0
 
     def observe(self, c2, allowed: bool, now: float) -> None:
         new = self._c2.update(c2, now)
+        self.landings += len(new)
         trace = self._open
         if trace is not None and new:
             trace["landed_at"] = float(getattr(c2, "ts", now) or now)

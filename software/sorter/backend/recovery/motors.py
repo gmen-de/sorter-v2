@@ -4,6 +4,7 @@ same ``shake``."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Callable
 
 from .profiles import ShakeProfile, shakeSeconds
@@ -47,6 +48,14 @@ class ChannelMotor:
         ):
             return None
         return shakeSeconds(profile, self.stepper.microsteps_for_degrees(profile.amplitude_deg))
+
+    def shakeFor(self, profile: ShakeProfile, seconds: float) -> float | None:
+        """Shake the channel with ``profile`` for about ``seconds``: as many of
+        its strokes as fit."""
+        one = shakeSeconds(
+            replace(profile, cycles=1), self.stepper.microsteps_for_degrees(profile.amplitude_deg)
+        )
+        return self.shake(replace(profile, cycles=max(1, round(seconds / max(one, 1e-3)))))
 
     def idle(self) -> bool:
         try:

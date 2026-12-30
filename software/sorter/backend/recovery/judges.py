@@ -41,6 +41,25 @@ def pieceGoneFrom(perception: Any, channel: int, box: Box) -> Judge:
     return judge
 
 
+def pieceArrivedOn(perception: Any, channel: int) -> Judge:
+    """Free once a piece the channel did not hold when this was made shows up on
+    it: what the channel above was to bring has come."""
+    state = perception.read_states().get(channel)
+    known = {
+        getattr(p, "sv_bt_track_id", None) for p in (getattr(state, "pieces", ()) or ())
+    }
+
+    def judge(since: float) -> Optional[bool]:
+        newest = _newest(perception, channel, since)
+        if newest is None:
+            return None
+        return any(
+            getattr(p, "sv_bt_track_id", None) not in known for p in (getattr(newest, "pieces", ()) or ())
+        )
+
+    return judge
+
+
 def _exitWidth(channel_def: Any) -> int:
     return len(set(channel_def.exit_sections) - set(channel_def.precise_sections))
 

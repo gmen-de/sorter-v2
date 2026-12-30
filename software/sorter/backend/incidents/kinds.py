@@ -72,6 +72,17 @@ KINDS: dict[str, IncidentKind] = {
             procedure="c4_shake_off",
         ),
         IncidentKind(
+            "hopper_dry",
+            title="Hopper empty or blocked",
+            todo="C1 has brought nothing for a while, even after it was turned back and shaken. The hopper is empty or something blocks it. Fill it or clear it, then press Done.",
+            actions=("done",),
+            scope="Feeder",
+            description="C1 was allowed to feed C2 but no piece came, and shaking it did not help.",
+            default_handling=AUTOMATIC,
+            automatic_label="Turn C1 back and shake it, then call the operator",
+            procedure="c1_hopper_free",
+        ),
+        IncidentKind(
             "piece_held",
             title="A piece is stuck where pieces land",
             todo="A piece where pieces land on {subject} does not move with the channel; it most likely hangs off the channel above. Take it off, then press Done.",

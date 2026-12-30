@@ -20,6 +20,7 @@ from .dispense_gate import DispenseGate
 from .exit_step import ExitStep, exitStep
 from .held import FreeTurn, HeldAtLanding, HeldPieces
 from .handoff_trace import ExitTrace, FeedTrace
+from .hopper import FREE, HopperWatch
 
 # A deliberately simple pulsing state machine on the new perception stack.
 #
@@ -384,6 +385,7 @@ class PulsePerceptionFeeding(BaseState):
                 2, c2, cfg.ch2_max_pieces
             )
             self._feedTrace().observe(c2, c1_may_feed, time.time())
+            self._watchHopper(c1_may_feed, now_mono, cfg)
             if c1_may_feed and not self._busy(stepper):
                 pulse_deg = cfg.ch1_pulse_output_deg
                 if cfg.c1_escalate_after_pulses > 0:
@@ -536,6 +538,50 @@ class PulsePerceptionFeeding(BaseState):
             gearedMicrosteps(stepper, CHANNEL_OUTPUT_GEAR_RATIO, sign),
             speed=channelMoveSpeed(cfg, channel),
         )
+
+    def _hopper(self) -> HopperWatch:
+        if "_hopper_watch" not in self.__dict__:
+            self._hopper_watch = HopperWatch()
+        return self._hopper_watch
+
+    def _watchHopper(self, may_feed: bool, now: float, cfg: PulsePerceptionConfig) -> None:
+        """C1 may feed C2 but nothing new comes (hopper.py): shake it free the
+        first time, tell the operator the second."""
+        verdict = self._hopper().update(may_feed, self._feedTrace().landings, now, cfg.c1_dry_after_s)
+        if verdict is None:
+            return
+        import incidents
+        import recovery
+        from recovery.judges import pieceArrivedOn
+        from recovery.procedures import hopperProcedure
+
+        mode = incidents.handling("hopper_dry")
+        if mode == incidents.OFF:
+            return
+        shaking = verdict == FREE and mode == incidents.AUTOMATIC
+        if not incidents.report(
+            self.gc,
+            "hopper_dry",
+            subject="C1",
+            channel="c1",
+            channel_label="C1",
+            stage="shaking" if shaking else "empty_or_blocked",
+        ):
+            return
+        self.gc.logger.warning(
+            f"PulsePerception: C1 brought nothing for {cfg.c1_dry_after_s:.0f} s although C2 was ready: "
+            + ("turning it back and shaking it" if shaking else "telling the operator")
+        )
+        if shaking:
+            recovery.start(
+                self.gc,
+                hopperProcedure(cfg.c1_dry_back_deg, cfg.c1_dry_shake_s),
+                kind="hopper_dry",
+                motors={"this": self._recoveryMotor(1, cfg)},
+                judge=pieceArrivedOn(self.gc.perception_service, 2),
+                # Giving up is not a failure: the next look decides.
+                auto_resolve_on_give_up=True,
+            )
 
     def _c1WorstCaseActive(self, c2, c3, c4, now: float, cfg: PulsePerceptionConfig) -> bool:
         """Whether the C1 worst-case override (see config.py) should pulse C1

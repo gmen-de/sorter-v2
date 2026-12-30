@@ -49,7 +49,7 @@ def current() -> Optional[dict[str, Any]]:
 
 def start(
     gc: Any,
-    procedure: str,
+    procedure: "str | Procedure",
     *,
     kind: str,
     motors: dict[str, ChannelMotor],
@@ -64,7 +64,9 @@ def start(
 
     if _run is not None or incidents.openIncident(gc, kind) is None:
         return False
-    _run = _Run(Recovery(PROCEDURES[procedure], motors, judge, exit_turn), kind, auto_resolve_on_give_up=auto_resolve_on_give_up)
+    _run = _Run(Recovery(
+        PROCEDURES[procedure] if isinstance(procedure, str) else procedure, motors, judge, exit_turn
+    ), kind, auto_resolve_on_give_up=auto_resolve_on_give_up)
     _publish(gc, _run)
     return True
 

@@ -24,6 +24,9 @@ class Move:
     to_exit: bool = False
     probe_deg: float = 0.0
     settle_s: float = 1.0
+    # A shake that runs this long (its cycles worked out from it) instead of the
+    # profile's own cycle count. 0 = the profile's own.
+    seconds: float = 0.0
 
     def describe(self, names: dict[str, str]) -> str:
         name = names.get(self.channel, self.channel)
@@ -31,6 +34,8 @@ class Move:
             what = f"Turn {name} to bring the piece into its exit"
         elif self.shake:
             what = f"Shake {name}: {shakeProfile(self.shake).label}"
+            if self.seconds:
+                what += f" for {self.seconds:g} s"
         else:
             way = "back" if self.turn_deg < 0 else "forward"
             what = f"Turn {name} {way} {abs(self.turn_deg):g}°"
@@ -91,4 +96,22 @@ C4_SHAKE_OFF = Procedure(
     restore=True,
 )
 
-PROCEDURES: dict[str, Procedure] = {p.key: p for p in (LANDING_HELD, C4_SHAKE_OFF)}
+def hopperProcedure(back_deg: float = 270.0, shake_s: float = 20.0) -> Procedure:
+    """What C1 does when it has brought nothing for a while although C2 was
+    ready: turn back, then shake as hard as a shake goes. Freed as soon as a
+    new piece shows up on C2."""
+    return Procedure(
+        "c1_hopper_free",
+        "Free a hopper that brings nothing",
+        (
+            Move("this", turn_deg=-abs(back_deg), settle_s=1.5),
+            Move("this", shake="max", seconds=shake_s, settle_s=1.5),
+        ),
+    )
+
+
+# C1's bulk hopper has stopped bringing pieces (it is empty, or something
+# blocks it): turn it back and shake it hard (2026-12-30).
+C1_HOPPER_FREE = hopperProcedure()
+
+PROCEDURES: dict[str, Procedure] = {p.key: p for p in (LANDING_HELD, C4_SHAKE_OFF, C1_HOPPER_FREE)}

@@ -38,6 +38,9 @@ class Snapshot:
     # feeder_ch2's current state and the monotonic time it entered it; None if
     # unknown.
     feeder_ch2_state: tuple[str, float] | None
+    # Restart the backend once an empty or blocked hopper has been told (see
+    # Notice.restart_after): the lights and motors go off and it draws less.
+    restart_on_dry_hopper: bool = False
 
 
 @dataclass
@@ -47,6 +50,8 @@ class Notice:
     body: str
     tag: str
     unless: str | None = None
+    # Restart the backend once this has been sent.
+    restart_after: bool = False
 
 
 class Detector:
@@ -91,6 +96,16 @@ class Detector:
         if self._incident_told or now - self._incident_waiting_since < _INCIDENT_AFTER_S:
             return []
         self._incident_told = True
+        if card["kind"] == "hopper_dry" and snap.restart_on_dry_hopper:
+            return [
+                Notice(
+                    "incident",
+                    card["title"],
+                    f"{card['todo']} The backend restarts now to switch the lights and motors off: start the machine again once the hopper is right.",
+                    "incident",
+                    restart_after=True,
+                )
+            ]
         return [Notice("incident", card["title"], card["todo"], "incident")]
 
     def _stops(self, now: float, snap: Snapshot) -> list[Notice]:
@@ -142,6 +157,10 @@ class Detector:
 
     def _feederEmpty(self, now: float, snap: Snapshot) -> list[Notice]:
         state = snap.feeder_ch2_state
+        if snap.incident is not None:
+            # An open incident says what is wrong (a hopper that brings nothing
+            # is one): no second message for the same thing.
+            return []
         since = state[1] if state is not None and state[0] == "empty" else None
         if since != self._feeder_empty_since:
             self._feeder_empty_since, self._feeder_empty_told = since, False
@@ -206,7 +225,17 @@ def readSnapshot() -> Snapshot:
         hardware_error=dict(error) if error else None,
         full_bins=_fullBins(),
         feeder_ch2_state=_machineState("feeder_ch2"),
+        restart_on_dry_hopper=_restartOnDryHopper(),
     )
+
+
+def _restartOnDryHopper() -> bool:
+    try:
+        from toml_config import getPulsePerceptionConfig
+
+        return bool(getPulsePerceptionConfig().get("c1_dry_restart_backend", True))
+    except Exception:
+        return False
 
 
 def _machineName() -> str:
@@ -248,6 +277,17 @@ class PushWatcher:
         for notice in self._detector.observe(time.monotonic(), readSnapshot()):
             message = {"title": f"{_machineName()}: {notice.title}", "body": notice.body, "tag": notice.tag}
             store.notify(notice.event, message, unless=notice.unless)
+            if notice.restart_after:
+                _restartBackend()
+
+
+def _restartBackend() -> None:
+    from server import shared_state
+    from server.routers.system import restart_system
+
+    if shared_state.gc_ref is not None:
+        shared_state.gc_ref.logger.warning("push watcher: the hopper is empty or blocked and the operator is told: restarting the backend")
+    restart_system()
 
 
 _watcher = PushWatcher()

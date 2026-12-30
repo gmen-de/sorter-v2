@@ -39,13 +39,14 @@ def test_the_vapid_token_is_signed_by_the_machine_key() -> None:
     key.verify(der, f"{head}.{claims}".encode(), ec.ECDSA(hashes.SHA256()))
 
 
-def _snap(running=False, incident=None, error=None, full=(), feeder_ch2=None):
+def _snap(running=False, incident=None, error=None, full=(), feeder_ch2=None, restart_dry=False):
     return watcher.Snapshot(
         running=running,
         incident=incident,
         hardware_error=error,
         full_bins=set(full),
         feeder_ch2_state=feeder_ch2,
+        restart_on_dry_hopper=restart_dry,
     )
 
 
@@ -166,3 +167,41 @@ def test_the_key_stays_the_same(client) -> None:
 def test_a_plain_http_endpoint_is_refused(client) -> None:
     body = {"subscription": {"endpoint": "http://10.0.0.1/x", "keys": {"p256dh": "p", "auth": "a"}}}
     assert client.post("/api/push/subscribe", json=body).status_code == 400
+
+
+def _dry_card():
+    return {"kind": "hopper_dry", "title": "Hopper empty or blocked", "todo": "Fill it.", "subject": "C1", "since": 1}
+
+
+def test_an_empty_hopper_is_told_and_then_the_backend_restarts() -> None:
+    d = watcher.Detector()
+    assert d.observe(0, _snap(incident=_dry_card(), restart_dry=True)) == []
+    (notice,) = d.observe(9, _snap(incident=_dry_card(), restart_dry=True))
+    assert notice.event == "incident" and notice.restart_after
+    assert "restarts" in notice.body and "Fill it." in notice.body
+    assert d.observe(20, _snap(incident=_dry_card(), restart_dry=True)) == []
+
+
+def test_without_the_setting_or_for_another_incident_nothing_restarts() -> None:
+    d = watcher.Detector()
+    d.observe(0, _snap(incident=_dry_card()))
+    (notice,) = d.observe(9, _snap(incident=_dry_card()))
+    assert not notice.restart_after
+    d = watcher.Detector()
+    d.observe(0, _snap(incident=_card(), restart_dry=True))
+    (notice,) = d.observe(9, _snap(incident=_card(), restart_dry=True))
+    assert not notice.restart_after
+
+
+def test_the_restart_follows_the_message(monkeypatch) -> None:
+    order = []
+    monkeypatch.setattr(watcher.store, "notify", lambda *a, **k: order.append("notify"))
+    monkeypatch.setattr(watcher, "_restartBackend", lambda: order.append("restart"))
+    monkeypatch.setattr(watcher, "readSnapshot", lambda: _snap(incident=_dry_card(), restart_dry=True))
+    monkeypatch.setattr(watcher, "_machineName", lambda: "Sorter")
+    w = watcher.PushWatcher()
+    times = iter([0.0, 9.0])
+    monkeypatch.setattr(watcher.time, "monotonic", lambda: next(times))
+    w._tick()
+    w._tick()
+    assert order == ["notify", "restart"]

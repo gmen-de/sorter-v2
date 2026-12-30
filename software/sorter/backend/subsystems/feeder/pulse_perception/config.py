@@ -82,6 +82,18 @@ class PulsePerceptionConfig:
     # c1_escalate_max_factor times the base. 0 = off. Resets when a piece lands.
     c1_escalate_after_pulses: int = 0
     c1_escalate_max_factor: float = 4.0
+    # A hopper that brings nothing: C1 was allowed to feed C2 (its drop zone
+    # clear, room on it) for this long and no new piece showed up. The first
+    # time, C1 turns back c1_dry_back_deg and shakes as hard as it can for
+    # c1_dry_shake_s; the second time (another c1_dry_after_s without a piece)
+    # the hopper-empty-or-blocked incident is raised and the operator told.
+    # 0 = off.
+    c1_dry_after_s: float = 120.0
+    c1_dry_back_deg: float = 270.0
+    c1_dry_shake_s: float = 20.0
+    # Once the operator has been told, restart the backend: the lights and
+    # motors go off and the machine draws less. It comes back up idle.
+    c1_dry_restart_backend: bool = True
     # Worst-case escape hatch. C1 has no camera, so a long piece can rest on it
     # while still overhanging into C2's drop zone: C2 reads that spot as
     # occupied forever (the piece never actually lands there) and C1 freezes
@@ -185,6 +197,10 @@ FIELD_META: list[dict] = [
     {"section": "C1 (bulk)", "key": "ch1_pulse_pause_ms", "label": "C1 pause between pulses (ms)", "type": "int", "default": _DEFAULTS.ch1_pulse_pause_ms, "description": "Pause between C1 bulk pulses."},
     {"section": "C1 (bulk)", "key": "c1_escalate_after_pulses", "label": "C1 escalate after (pulses without a landing)", "type": "int", "default": _DEFAULTS.c1_escalate_after_pulses, "description": "After this many C1 pulses with no new piece landing on C2, each further run of this many pulses makes the pulse one base step longer (up to the max factor). Resets when a piece lands. 0 = off (the default)."},
     {"section": "C1 (bulk)", "key": "c1_escalate_max_factor", "label": "C1 escalate max factor", "type": "float", "default": _DEFAULTS.c1_escalate_max_factor, "description": "Longest C1 pulse while escalating, as a multiple of the C1 bulk pulse distance."},
+    {"section": "C1 (bulk)", "key": "c1_dry_after_s", "label": "Hopper brings nothing for (s)", "type": "float", "default": _DEFAULTS.c1_dry_after_s, "description": "C1 may feed C2 (its drop zone is clear, there is room) but no new piece has shown up on C2 for this long. The first time C1 turns back and shakes hard; the second time the hopper is reported empty or blocked and the operator is told. 0 = off."},
+    {"section": "C1 (bulk)", "key": "c1_dry_back_deg", "label": "Hopper: turn C1 back (output deg)", "type": "float", "default": _DEFAULTS.c1_dry_back_deg, "description": "How far C1 turns backwards before it shakes, when the hopper has brought nothing."},
+    {"section": "C1 (bulk)", "key": "c1_dry_shake_s", "label": "Hopper: shake C1 for (s)", "type": "float", "default": _DEFAULTS.c1_dry_shake_s, "description": "How long C1 shakes, at the strongest shake, when the hopper has brought nothing."},
+    {"section": "C1 (bulk)", "key": "c1_dry_restart_backend", "label": "Hopper: restart the backend once told", "type": "bool", "default": _DEFAULTS.c1_dry_restart_backend, "description": "After the operator has been told the hopper is empty or blocked, restart the backend so the lights and motors go off and the machine draws less. It comes back up idle: start it again once the hopper is right."},
     {"section": "C1 (bulk)", "key": "c1_worst_case_enabled", "label": "C1 worst-case override", "type": "bool", "default": _DEFAULTS.c1_worst_case_enabled, "description": "C1 has no camera: a long piece can rest on it while still overhanging into C2's drop zone, which then reads as occupied forever and freezes C1. When C2's drop zone has stayed occupied this long AND C3 and C4 have both run empty the whole time (so the whole line below has genuinely dried up, not just one slow piece passing through), pulse C1 anyway until C2 holds enough pieces again. Off by default."},
     {"section": "C1 (bulk)", "key": "c1_worst_case_stuck_s", "label": "C1 worst-case: C2 stuck for (s)", "type": "float", "default": _DEFAULTS.c1_worst_case_stuck_s, "description": "How long C2's drop zone must have stayed continuously occupied, with C3 and C4 both empty the whole time, before the worst-case override starts pulsing C1 regardless."},
     {"section": "C1 (bulk)", "key": "c1_worst_case_resume_pieces", "label": "C1 worst-case: resume once C2 holds more than (pieces)", "type": "int", "default": _DEFAULTS.c1_worst_case_resume_pieces, "description": "Once the worst-case override is pulsing C1, it stops and C1 returns to its normal drop-zone gate once C2 holds more pieces than this."},

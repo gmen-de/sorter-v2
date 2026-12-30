@@ -45,7 +45,7 @@ class Recovery:
         self.index = 0
         self.state = RUNNING
         self.restoring = False
-        self._motions: list[tuple[str, str, float | str]] = []
+        self._motions: list[tuple[str, str, object]] = []
         self._moving: Optional[str] = None
         self._wait_until = 0.0
         self._settled_at: Optional[float] = None
@@ -123,13 +123,13 @@ class Recovery:
         self._begin(self.procedure.moves[self.index])
 
     def _begin(self, move: Move) -> None:
-        motions: list[tuple[str, str, float | str]] = []
+        motions: list[tuple[str, str, object]] = []
         if move.to_exit:
             deg = self.exit_turn() if self.exit_turn is not None else None
             if deg:
                 motions.append(("this", "turn", float(deg)))
         elif move.shake:
-            motions.append((move.channel, "shake", move.shake))
+            motions.append((move.channel, "shake", (move.shake, move.seconds)))
         elif move.turn_deg:
             motions.append((move.channel, "turn", move.turn_deg))
         if move.probe_deg:
@@ -145,7 +145,10 @@ class Recovery:
             if seconds is not None and role == "this":
                 self._net_turn += float(value)
         else:
-            seconds = motor.shake(shakeProfile(str(value)))
+            key, length = value if isinstance(value, tuple) else (value, 0.0)
+            profile = shakeProfile(str(key))
+            shake_for = getattr(motor, "shakeFor", None)
+            seconds = shake_for(profile, length) if length and callable(shake_for) else motor.shake(profile)
         if seconds is None:
             # The motor would not take it: try again a moment later.
             self._motions.insert(0, (role, kind, value))
