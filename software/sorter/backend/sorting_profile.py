@@ -36,7 +36,16 @@ ANY_COLOR = "any_color"
 _BASE_PART_STEPS = (
     re.compile(r"assy\d*$"),
     re.compile(r"(pb|pr|pat|ps|px|p)\d+[a-z]?[LR]?$"),
-    re.compile(r"c\d\d$"),
+    # More print forms: 973pa7, 3005pe1, 3626pt3, 3626pc2; 973psm, 973pse; 3001ptSs.
+    re.compile(r"(?<=\d)(pa|pe|pt|pc)\d+[a-z]?[LR]?$"),
+    re.compile(r"(?<=\d)(ps[a-z]|pt[A-Za-z]+)$"),
+    # Assemblies and color or print variants numbered after the part: 970c01,
+    # 970c110, 973c001, 970cm00, 970d01.
+    re.compile(r"c\d{2,3}$"),
+    re.compile(r"cm\d+$"),
+    re.compile(r"(?<=\d)d\d\d$"),
+    # The old mold of a part (3001old).
+    re.compile(r"(?<=\d)old$"),
     re.compile(r"(?<=\d)[a-z]$"),
 )
 

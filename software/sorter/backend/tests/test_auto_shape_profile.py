@@ -156,3 +156,15 @@ def test_every_print_and_mold_suffix_is_taken_off() -> None:
     assert {shapeCategory(p) for p in ("3794", "3794a", "3794b")} == {"3794"}
     assert {shapeCategory(p) for p in ("973p40c03", "973pb3627c01")} == {"973"}
     assert shapeCategory("3001") != shapeCategory("3002")
+
+
+def test_numbered_variants_and_old_molds_fold_into_the_part() -> None:
+    from sorting_profile import shapeCategory
+
+    # 970 is one shape however its legs are numbered or printed.
+    assert {shapeCategory(p) for p in ("970c110", "970d01", "970d31", "970d31pb01", "970cm00", "970c01")} == {"970"}
+    assert {shapeCategory(p) for p in ("973", "973c001", "973pa7", "973psm", "973pse")} == {"973"}
+    assert {shapeCategory(p) for p in ("3005", "3005pe1", "3002old", "3002")} == {"3005", "3002"}
+    assert shapeCategory("3001old") == "3001" and shapeCategory("3001ptSs") == "3001"
+    # Other families are not touched.
+    assert shapeCategory("x187") == "x187" and shapeCategory("bb1389") == "bb1389"

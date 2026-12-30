@@ -3,8 +3,8 @@
 	// (colour and mold version do not matter), with its picture and how many
 	// there are. Tick the parts to sort out, say for each whether it goes to a
 	// small or a large bin, give them a bin (several parts may share one), and
-	// make a resort profile on Hive from them. The plan has chosen and placed
-	// the shapes already; each can be changed.
+	// make a resort profile on Hive from them. Nothing is chosen or placed for
+	// you: every shape is listed, ticking and giving a bin is yours.
 	import { getBackendHttpBase, machineHttpBaseUrlFromWsUrl } from '$lib/backend';
 	import AppShell from '$lib/components/AppShell.svelte';
 	import Alert from '$lib/components/ui/Alert.svelte';
@@ -32,7 +32,6 @@
 	type Sort = 'pieces' | 'volume';
 
 	const manager = getMachinesContext();
-	const PAGE = 120;
 
 	let plan = $state<ResortPlan | null>(null);
 	let loading = $state(true);
@@ -51,7 +50,6 @@
 	let show = $state<Show>('all');
 	let sort = $state<Sort>('pieces');
 	let onlyChosen = $state(false);
-	let shown = $state(PAGE);
 	// The bin the chosen parts are given together.
 	let bulkBin = $state('');
 
@@ -70,8 +68,8 @@
 		error = null;
 		try {
 			const next = await fetchResortPlan(baseUrl(), 'bin');
-			chosen = Object.fromEntries(next.shapes.map((s) => [s.part_id, s.included]));
-			binOf = Object.fromEntries(next.shapes.map((s) => [s.part_id, s.address ? key(s.address) : '']));
+			chosen = Object.fromEntries(next.shapes.map((s) => [s.part_id, false]));
+			binOf = Object.fromEntries(next.shapes.map((s) => [s.part_id, '']));
 			sizeOf = Object.fromEntries(next.shapes.map((s) => [s.part_id, s.large ? 'large' : 'small']));
 			plan = next;
 		} catch (e: unknown) {
@@ -108,48 +106,45 @@
 		return size === 'large' ? large : [...bins.filter((b) => b.bin_class === 'small'), ...large];
 	}
 
-	function optionsFor(size: Size) {
+	const byId = $derived(new Map((plan?.shapes ?? []).map((s) => [s.part_id, s])));
+
+	// What a bin already takes: "3001 Brick 2 x 4", "+ 2 more" for the rest.
+	// ``self`` is the part the list is for: it is not counted as someone else.
+	function takes(bin: string, self?: string): string {
+		const others = (occupants.get(bin) ?? []).filter((id) => id !== self);
+		if (others.length === 0) return self && occupants.get(bin)?.includes(self) ? 'this part' : 'free';
+		const first = byId.get(others[0]);
+		const name = first?.part_name ? ` ${first.part_name}` : '';
+		return `${others[0]}${name}${others.length > 1 ? ` +${others.length - 1} more` : ''}`;
+	}
+
+	function optionsFor(size: Size, self?: string) {
 		return [
 			{ value: '', label: 'No bin' },
-			...binsFor(size).map((b) => {
-				const n = occupants.get(key(b.address))?.length ?? 0;
-				return {
-					value: key(b.address),
-					label: `${b.bin} · ${b.bin_class}`,
-					hint: n === 0 ? 'free' : n === 1 ? '1 part' : `${n} parts`
-				};
-			})
-		];
-	}
-	const options = $derived({ small: optionsFor('small'), large: optionsFor('large') });
-	const allBinOptions = $derived([
-		{ value: '', label: 'Choose a bin' },
-		...(plan?.bins ?? []).map((b) => {
-			const n = occupants.get(key(b.address))?.length ?? 0;
-			return {
+			...binsFor(size).map((b) => ({
 				value: key(b.address),
 				label: `${b.bin} · ${b.bin_class}`,
-				hint: n === 0 ? 'free' : n === 1 ? '1 part' : `${n} parts`
-			};
-		})
+				hint: takes(key(b.address), self)
+			}))
+		];
+	}
+	const allBinOptions = $derived([
+		{ value: '', label: 'Choose a bin' },
+		...(plan?.bins ?? []).map((b) => ({
+			value: key(b.address),
+			label: `${b.bin} · ${b.bin_class}`,
+			hint: takes(key(b.address))
+		}))
 	]);
 
 	function fits(size: Size, bin: string): boolean {
 		return size === 'small' || binClass.get(bin) === 'large';
 	}
 
-	// A part just ticked without a bin gets the first free one it may use.
-	function ticked(shape: ResortShape) {
-		if (!chosen[shape.part_id] || binOf[shape.part_id]) return;
-		const free = binsFor(sizeOf[shape.part_id]).find((b) => !occupants.has(key(b.address)));
-		if (free) binOf[shape.part_id] = key(free.address);
-	}
-
 	// A part moved to the other size keeps its bin only when the bin still suits it.
 	function resized(shape: ResortShape) {
 		const bin = binOf[shape.part_id];
 		if (bin && !fits(sizeOf[shape.part_id], bin)) binOf[shape.part_id] = '';
-		ticked(shape);
 	}
 
 	function matches(shape: ResortShape) {
@@ -170,7 +165,6 @@
 			? [...list].sort((a, b) => b.pieces - a.pieces || a.part_id.localeCompare(b.part_id))
 			: [...list].sort((a, b) => b.volume - a.volume || b.pieces - a.pieces);
 	});
-	const rows = $derived(found.slice(0, shown));
 
 	function whole(n: number) {
 		return Math.round(n).toLocaleString('en-US');
@@ -185,10 +179,7 @@
 	const sharedBins = $derived([...occupants.values()].filter((list) => list.length > 1).length);
 
 	function tickShown(on: boolean) {
-		for (const shape of rows) {
-			chosen[shape.part_id] = on;
-			if (on) ticked(shape);
-		}
+		for (const shape of found) chosen[shape.part_id] = on;
 	}
 
 	// The same bin for every part that is ticked (a large part cannot go to a
@@ -319,13 +310,11 @@
 					placeholder="Part number or name"
 					class="w-56 max-w-full"
 					bind:value={search}
-					oninput={() => (shown = PAGE)}
 				/>
 				<SegmentedControl
 					label="Which parts"
 					size="sm"
 					bind:value={show}
-					onchange={() => (shown = PAGE)}
 					options={[
 						{ value: 'all', label: 'All' },
 						{ value: 'small', label: 'Small' },
@@ -341,11 +330,11 @@
 						{ value: 'volume', label: 'Most volume' }
 					]}
 				/>
-				<Checkbox bind:checked={onlyChosen} onchange={() => (shown = PAGE)}>Only chosen</Checkbox>
+				<Checkbox bind:checked={onlyChosen}>Only chosen</Checkbox>
 				<span class="text-sm text-ink-muted">{whole(found.length)} of {whole(plan.shapes.length)} shapes</span>
 				<div class="ml-auto flex flex-wrap items-center gap-2">
-					<Button size="sm" onclick={() => tickShown(true)}>Choose the shown</Button>
-					<Button size="sm" variant="ghost" onclick={() => tickShown(false)}>Choose none of them</Button>
+					<Button size="sm" onclick={() => tickShown(true)}>Choose all shown</Button>
+					<Button size="sm" variant="ghost" onclick={() => tickShown(false)}>Choose none</Button>
 				</div>
 			</div>
 
@@ -362,16 +351,17 @@
 					Give them this bin
 				</Button>
 				<span class="text-xs text-ink-muted">
-					Large parts only fit the large bins; small parts take the small bins first. Parts with fewer than
-					{plan.min_pieces} pieces are not chosen at first. Using the profile empties the bins' assignments.
+					Nothing is chosen for you. Large parts only fit the large bins; small parts may use the small
+					bins and the large ones. Every bin lists who is already going into it. Using the profile empties
+					the bins' assignments.
 				</span>
 			</div>
 
-			{#if rows.length === 0}
+			{#if found.length === 0}
 				<p class="px-1 py-6 text-sm text-ink-muted">No parts here.</p>
 			{:else}
 				<ul class="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-2">
-					{#each rows as shape (shape.part_id)}
+					{#each found as shape (shape.part_id)}
 						<li
 							class="flex flex-col gap-2 border bg-surface p-3 {chosen[shape.part_id]
 								? 'border-primary'
@@ -380,7 +370,6 @@
 							<div class="flex items-start justify-between gap-2">
 								<Checkbox
 									bind:checked={chosen[shape.part_id]}
-									onchange={() => ticked(shape)}
 									aria-label="Sort out {shape.part_id}"
 								/>
 								<span class="num text-xl font-semibold text-ink">{whole(shape.pieces)}</span>
@@ -412,34 +401,30 @@
 									{shape.box_source === 'measured' ? '' : '~'}{whole(shape.volume)} mm³
 								</div>
 							</div>
-							<SegmentedControl
-								label="Bin size for {shape.part_id}"
-								size="sm"
-								full
-								bind:value={sizeOf[shape.part_id]}
-								onchange={() => resized(shape)}
-								options={[
-									{ value: 'small', label: 'Small' },
-									{ value: 'large', label: 'Large' }
-								]}
-							/>
-							<Select
-								size="sm"
-								label="Bin for {shape.part_id}"
-								disabled={!chosen[shape.part_id]}
-								bind:value={binOf[shape.part_id]}
-								options={options[sizeOf[shape.part_id]]}
-							/>
+							{#if chosen[shape.part_id]}
+								<SegmentedControl
+									label="Bin size for {shape.part_id}"
+									size="sm"
+									full
+									bind:value={sizeOf[shape.part_id]}
+									onchange={() => resized(shape)}
+									options={[
+										{ value: 'small', label: 'Small' },
+										{ value: 'large', label: 'Large' }
+									]}
+								/>
+								<Select
+									size="sm"
+									label="Bin for {shape.part_id}"
+									bind:value={binOf[shape.part_id]}
+									options={optionsFor(sizeOf[shape.part_id], shape.part_id)}
+								/>
+							{:else}
+								<div class="text-xs text-ink-muted">{sizeOf[shape.part_id] === 'large' ? 'Large' : 'Small'} bin</div>
+							{/if}
 						</li>
 					{/each}
 				</ul>
-				{#if found.length > rows.length}
-					<div>
-						<Button size="sm" variant="ghost" onclick={() => (shown += PAGE)}>
-							Show {Math.min(PAGE, found.length - rows.length)} more
-						</Button>
-					</div>
-				{/if}
 			{/if}
 		{/if}
 	</div>
