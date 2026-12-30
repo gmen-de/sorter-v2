@@ -320,6 +320,7 @@
 	items={[
 		{ href: '/', label: 'Dashboard' },
 		{ href: '/bins', label: 'Bins' },
+		{ href: '/exit-bin', label: 'Exit Bin' },
 		{ href: '/3d', label: '3D' },
 		{ href: '/profiles', label: 'Profiles' },
 		{

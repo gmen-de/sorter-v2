@@ -182,7 +182,9 @@ export type ResortBin = {
 };
 
 export type ResortPlan = {
-	since: string;
+	// 'bin': the exit bin's whole current content (no window, so no since).
+	source: 'bin' | 'window';
+	since: string | null;
 	profile_name: string | null;
 	new_profile_name: string;
 	exited_pieces: number;
@@ -209,20 +211,26 @@ export type ResortResult = ApplyProfileResponse & {
 	identified_pieces: number;
 };
 
-export async function fetchResortPlan(baseUrl: string): Promise<ResortPlan> {
-	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort/plan`, { method: 'POST' });
+export async function fetchResortPlan(
+	baseUrl: string,
+	source: 'bin' | 'window' = 'window'
+): Promise<ResortPlan> {
+	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort/plan?source=${source}`, {
+		method: 'POST'
+	});
 	return unwrap<ResortPlan>(res);
 }
 
 // Shapes given the same bin share it.
 export async function createResortProfile(
 	baseUrl: string,
-	assignments: ResortAssignment[]
+	assignments: ResortAssignment[],
+	source: 'bin' | 'window' = 'window'
 ): Promise<ResortResult> {
 	const res = await fetch(`${baseUrl}/api/sorting-profiles/resort`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ assignments })
+		body: JSON.stringify({ assignments, source })
 	});
 	return unwrap<ResortResult>(res);
 }

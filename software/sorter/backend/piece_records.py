@@ -1270,6 +1270,24 @@ def exitedPartCountsSince(
     }
 
 
+def partNames(part_ids: list[str]) -> dict[str, str]:
+    """A name per part number, from the records: the one most recently
+    recorded. Part numbers with no name are left out."""
+    names: dict[str, str] = {}
+    ids = [str(p) for p in part_ids if p]
+    with _connection() as conn:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for part_id, name in conn.execute(
+                f"SELECT part_id, MAX(part_name) FROM piece_records WHERE part_id IN ({marks}) "
+                "AND part_name IS NOT NULL AND part_name <> '' GROUP BY part_id",
+                chunk,
+            ):
+                names[str(part_id)] = str(name)
+    return names
+
+
 def rateBuckets(since: float, bucket_s: float) -> list[dict[str, Any]]:
     """Pieces seen, classified, multi-dropped and exited per ``bucket_s`` since
     ``since`` (epoch seconds): the dashboard's rate graph. Buckets with no

@@ -249,3 +249,40 @@ def test_the_bins_to_give_out_are_in_reading_order_without_the_exit(monkeypatch)
     assert [(s["address"], s["per_section"]) for s in slots] == [
         ((0, 0, 1), 2), ((1, 0, 0), 3), ((1, 0, 1), 3), ((1, 0, 2), 3),
     ]
+
+
+def test_the_exit_bin_shapes_come_from_the_bins_whole_content(monkeypatch) -> None:
+    """The Exit Bin page lists what the bin holds now, colours added up and
+    molds folded into one shape; items with no part number are counted apart."""
+    import piece_records
+    from server.routers import bins, sorting_profiles
+
+    items = [
+        {"part_id": "3001", "color_id": "5", "count": 10, "brickognize_preview_url": "https://x/3001/5.webp"},
+        {"part_id": "3001", "color_id": "1", "count": 30, "brickognize_preview_url": "https://x/3001/1.webp"},
+        {"part_id": "3001pb007", "color_id": "1", "count": 2, "brickognize_preview_url": "https://x/pb.webp"},
+        {"part_id": "3022", "color_id": "1", "count": 4, "brickognize_preview_url": None},
+        {"part_id": None, "color_id": None, "count": 7},
+    ]
+    monkeypatch.setattr(sorting_profiles, "get_exit_bin", lambda: {"layer_index": 0, "section_index": 3, "bin_index": 0})
+    monkeypatch.setattr(
+        bins,
+        "get_bin_contents",
+        lambda: {"bins": [{"layer_index": 0, "section_index": 3, "bin_index": 0, "items": items}, {"layer_index": 1, "section_index": 0, "bin_index": 0, "items": [{"part_id": "9999", "count": 99}]}]},
+    )
+    monkeypatch.setattr(piece_records, "partNames", lambda ids: {"3001": "Brick 2 x 4", "3022": "Plate 2 x 2"})
+    shapes, pieces, unidentified = sorting_profiles._exit_bin_shapes()
+    assert [s["part_id"] for s in shapes] == ["3001", "3022"]
+    assert shapes[0]["pieces"] == 42 and shapes[0]["part_name"] == "Brick 2 x 4"
+    assert shapes[0]["preview_url"] == "https://x/3001/1.webp"
+    assert shapes[1]["preview_url"] is None
+    assert (pieces, unidentified) == (46, 7)
+
+
+def test_an_unknown_source_is_refused() -> None:
+    import pytest
+    from fastapi import HTTPException
+    from server.routers import sorting_profiles
+
+    with pytest.raises(HTTPException):
+        sorting_profiles._resort_source("nonsense", None, None)

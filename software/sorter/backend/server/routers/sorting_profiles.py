@@ -854,6 +854,68 @@ def _resort_shapes(since: float, until: Optional[float] = None) -> tuple[list[di
     return shapes, sum(shape["pieces"] for shape in shapes), counts["unidentified"]
 
 
+def _exit_bin_shapes() -> tuple[list[dict[str, Any]], int, int]:
+    """The shapes in the exit bin as the machine counts what is in it now
+    (the bin's contents, not a time window): what a person emptying the bin
+    would find. Most pieces first, each with a ``preview_url`` when one is
+    known; the pieces that had a part number, and those that had none."""
+    import piece_records
+    from server.routers.bins import get_bin_contents
+
+    cfg = get_exit_bin()
+    if not isinstance(cfg, dict):
+        raise HTTPException(status_code=400, detail="No exit bin is set, so there is nothing to list.")
+    address = (cfg["layer_index"], cfg["section_index"], cfg["bin_index"])
+    entry = next(
+        (
+            b
+            for b in get_bin_contents().get("bins") or []
+            if (b.get("layer_index"), b.get("section_index"), b.get("bin_index")) == address
+        ),
+        None,
+    )
+    pieces_of: dict[str, int] = {}
+    previews: dict[str, tuple[int, str]] = {}
+    unidentified = 0
+    for item in (entry or {}).get("items") or []:
+        count = int(item.get("count") or 0)
+        part_id = item.get("part_id")
+        if not part_id:
+            unidentified += count
+            continue
+        part_id = str(part_id)
+        pieces_of[part_id] = pieces_of.get(part_id, 0) + count
+        url = item.get("brickognize_preview_url")
+        if url and count > previews.get(part_id, (-1, ""))[0]:
+            previews[part_id] = (count, str(url))
+    names = piece_records.partNames(list(pieces_of))
+    shapes = groupByShape([(pid, names.get(pid), n) for pid, n in pieces_of.items()])
+    for shape in shapes:
+        own = previews.get(shape["part_id"])
+        shape["preview_url"] = (
+            own[1]
+            if own
+            else next((previews[v["part_id"]][1] for v in shape["variants"] if v["part_id"] in previews), None)
+        )
+    return shapes, sum(shape["pieces"] for shape in shapes), unidentified
+
+
+def _resort_source(
+    source: Optional[str], since_override: Optional[str], until_override: Optional[str]
+) -> tuple[list[dict[str, Any]], int, int, Optional[float], Optional[float], dict[str, Any]]:
+    """The shapes a resort is planned from, with the window they came from
+    (None, None for ``source == "bin"``, the bin's whole current content) and
+    the sync state of the running profile."""
+    if source == "bin":
+        shapes, pieces, unidentified = _exit_bin_shapes()
+        return shapes, pieces, unidentified, None, None, get_sorting_profile_sync_state() or {}
+    if source not in (None, "window"):
+        raise HTTPException(status_code=400, detail="source must be 'bin' or 'window'.")
+    since, until, sync_state = _resort_window(since_override, until_override)
+    shapes, pieces, unidentified = _resort_shapes(since, until)
+    return shapes, pieces, unidentified, since, until, sync_state
+
+
 def _shape_box(shape: dict[str, Any]) -> tuple[Optional[float], Optional[float], str]:
     """A shape's bounding box volume and longest axis, and where they are
     from: measured (Hive's dimensions of its own part number, else of its
@@ -926,7 +988,9 @@ def _resort_target_state() -> tuple[bool, Optional[str]]:
 
 
 @router.post("/api/sorting-profiles/resort/plan")
-def plan_resort_profile(since_override: Optional[str] = None, until_override: Optional[str] = None) -> dict[str, Any]:
+def plan_resort_profile(
+    since_override: Optional[str] = None, until_override: Optional[str] = None, source: Optional[str] = None
+) -> dict[str, Any]:
     """What a resort profile made now would hold: every shape in the exit bin
     since the running profile was put in place, with its picture, size and
     pieces, the most volume first; the bins to choose from; and the plan's own
@@ -938,8 +1002,7 @@ def plan_resort_profile(since_override: Optional[str] = None, until_override: Op
     window instead (see ``_resort_window``) — a run whose live result turned
     out unusable (a jam misrouted much of what it sorted) is replanned from
     the exit bin content an earlier, clean run actually used."""
-    since, until, sync_state = _resort_window(since_override, until_override)
-    shapes, pieces, unidentified = _resort_shapes(since, until)
+    shapes, pieces, unidentified, since, until, sync_state = _resort_source(source, since_override, until_override)
     slots = bin_slots()
     _measure(shapes, smallBinLimitMm(slots))
     shapes.sort(key=lambda shape: (-shape["volume"], -shape["pieces"], shape["part_id"]))
@@ -963,7 +1026,8 @@ def plan_resort_profile(since_override: Optional[str] = None, until_override: Op
     has_key, key_problem = _resort_target_state()
     profile_name = sync_state.get("profile_name")
     return {
-        "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat(),
+        "source": "bin" if source == "bin" else "window",
+        "since": datetime.fromtimestamp(since, tz=timezone.utc).isoformat() if since is not None else None,
         "until": datetime.fromtimestamp(until, tz=timezone.utc).isoformat() if until is not None else None,
         "profile_name": profile_name,
         "new_profile_name": nextRunName(profile_name, set()),
@@ -996,6 +1060,9 @@ class ResortCreatePayload(BaseModel):
     # window that is not necessarily the running profile, so a caller passes
     # the actual source's name (e.g. "StudSphere Run #7") to credit instead.
     source_profile_name_override: Optional[str] = None
+    # "bin": the shapes are those in the exit bin's whole current content (as
+    # /resort/plan?source=bin lists them), not a time window.
+    source: Optional[str] = None
 
 
 @router.post("/api/sorting-profiles/resort")
@@ -1005,8 +1072,9 @@ def create_resort_profile(payload: ResortCreatePayload) -> dict[str, Any]:
     first."""
     if shared_state.gc_ref is None:
         raise HTTPException(status_code=500, detail="Global config not initialized.")
-    since, until, sync_state = _resort_window(payload.since_override, payload.until_override)
-    shapes, pieces, unidentified = _resort_shapes(since, until)
+    shapes, pieces, unidentified, _since, _until, sync_state = _resort_source(
+        payload.source, payload.since_override, payload.until_override
+    )
     source_name = payload.source_profile_name_override or sync_state.get("profile_name")
     by_id = {shape["part_id"]: shape for shape in shapes}
     free = {tuple(slot["address"]) for slot in bin_slots()}
